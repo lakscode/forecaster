@@ -19,15 +19,19 @@ export interface Story {
   collected_at: string; sentiment: string; keywords: string[]; snippet: string; starred: boolean;
 }
 export interface DataSource {
+  /** Ordered by name in the database (as the dashboard orders them). */
   watchlists(): Promise<Watchlist[]>;
   companies(): Promise<Company[]>;
   keywords(): Promise<Array<{ term: string; enabled: boolean; exclude: string }>>;
   watchlistStats(watchlistId: number | null, days: number): Promise<Array<Record<string, unknown>>>;
-  mentions(f: MentionFilter, limit: number): Promise<Story[]>;
+  /** Newest first, as the dashboard lists them; total counts every match, not just the page returned. */
+  mentions(f: MentionFilter, limit: number): Promise<{ stories: Story[]; total: number }>;
+  /** The dashboard's figures (mention_stats) for the same filters. */
+  storyStats(f: Omit<MentionFilter, "matched">): Promise<Record<string, unknown>>;
   runs(limit: number): Promise<Array<Record<string, unknown>>>;
   /**
    * The list to use when a prompt names none: the asker's own default, else the team default.
-   * A watchlist id, "all" (every company) or null (no default: every company).
+   * A watchlist id, "all" (every company) or null (no default: the first watchlist by name is used).
    */
   defaultWatchlist(): Promise<{ id: number | "all" | null; source: "yours" | "team" | "none" }>;
   /** Start a run of one list and email its stories from the last `days` to the requester. Throws ToolError when refused. */
@@ -47,18 +51,32 @@ const int = (a: Args, k: string, def: number, min: number, max: number) => {
 
 const ALL = ["all", "all companies", "all watchlists", "everything", "*"];
 
-/** A named list, or the default when no name is given. `fromDefault` says the default was used. */
-interface ListChoice { list: Watchlist | null; fromDefault: "yours" | "team" | null }
+/** A named list, or the default when no name is given. `fromDefault` says which default was used. */
+type DefaultKind = "yours" | "team" | "first";
+interface ListChoice { list: Watchlist | null; fromDefault: DefaultKind | null }
 
-async function chooseList(ds: DataSource, ref: string | undefined): Promise<ListChoice> {
-  if (ref) return { list: await findList(ds, ref), fromDefault: null };
-  const d = await ds.defaultWatchlist();
-  if (typeof d.id !== "number") return { list: null, fromDefault: d.source === "none" ? null : d.source };
-  const list = (await ds.watchlists()).find((l) => l.id === d.id) ?? null;
-  return { list, fromDefault: list && d.source !== "none" ? d.source : null };
+/**
+ * The list a prompt means: the one it names, else the asker's default, else the team default, else the
+ * first watchlist by name (what the dashboard opens on when nothing is chosen). A default of "all" means
+ * every company.
+ */
+async function defaultList(ds: DataSource): Promise<ListChoice> {
+  const [d, lists] = await Promise.all([ds.defaultWatchlist(), ds.watchlists()]);
+  if (d.id === "all") return { list: null, fromDefault: d.source === "none" ? null : d.source };
+  const set = typeof d.id === "number" ? lists.find((l) => l.id === d.id) : undefined;
+  if (set) return { list: set, fromDefault: d.source === "none" ? null : d.source };
+  const first = lists[0]; // watchlists() is in the database's name order, the same order as the dashboard
+  return { list: first ?? null, fromDefault: first ? "first" : null };
 }
+async function chooseList(ds: DataSource, ref: string | undefined): Promise<ListChoice> {
+  return ref ? { list: await findList(ds, ref), fromDefault: null } : defaultList(ds);
+}
+const DEFAULT_LABEL: Record<DefaultKind, string> = {
+  yours: "Your default watchlist", team: "The team's default watchlist",
+  first: "The first watchlist (no default is set)",
+};
 const defaultNote = (c: ListChoice) =>
-  c.fromDefault ? { used_default: `${c.fromDefault === "yours" ? "Your" : "The team's"} default watchlist (no watchlist was named)` } : {};
+  c.fromDefault ? { used_default: `${DEFAULT_LABEL[c.fromDefault]}; no watchlist was named` } : {};
 
 async function findList(ds: DataSource, ref: string | undefined): Promise<Watchlist | null> {
   if (!ref) return null;
@@ -138,6 +156,24 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
     },
   },
   {
+    name: "story_stats",
+    title: "Story figures",
+    description: "The same figures as the Forecaster dashboard for a set of filters: total stories, unread, per channel, " +
+      "per company, per sentiment, top outlets and stories per day. Use it for any count or breakdown instead of " +
+      "counting search_stories results, which are only the newest page.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        watchlist: listArg,
+        company: { type: "string", description: "Company name or ticker" },
+        query: { type: "string", description: "Words to find in the headline, snippet, author or outlet" },
+        days: daysArg(7),
+        sentiment: { type: "string", enum: ["positive", "neutral", "negative"] },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "list_companies",
     title: "List companies",
     description: "Tracked companies (name, category, ticker, region, active), optionally only those on one watchlist.",
@@ -181,11 +217,11 @@ export const TOOLS: Tool[] = [...READ_TOOLS.map((t) => ({ ...t, annotations: { r
 export async function callTool(ds: DataSource, name: string, args: Args = {}): Promise<unknown> {
   switch (name) {
     case "list_watchlists": {
-      const [lists, d] = await Promise.all([ds.watchlists(), ds.defaultWatchlist()]);
-      const def = typeof d.id === "number" ? lists.find((l) => l.id === d.id) : undefined;
+      const [lists, c] = await Promise.all([ds.watchlists(), defaultList(ds)]);
+      const kind = { yours: "your default", team: "team default", first: "first watchlist; no default is set" };
       return {
-        default_watchlist: def ? `${def.name} (${d.source === "yours" ? "your default" : "team default"})` : "All companies",
-        watchlists: lists.map((l) => ({ ...l, is_default: l.id === def?.id })),
+        default_watchlist: c.list ? `${c.list.name} (${kind[c.fromDefault ?? "first"]})` : "All companies",
+        watchlists: lists.map((l) => ({ ...l, is_default: l.id === c.list?.id })),
       };
     }
     case "watchlist_overview": {
@@ -214,11 +250,30 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
         watchlist_id: list?.id, keyword_id: company?.id, sentiment,
       };
       const limit = int(args, "limit", 20, 1, 50);
-      const stories = await ds.mentions(f, limit);
+      const { stories, total } = await ds.mentions(f, limit);
       return {
+        total_matching: total,
+        showing: stories.length,
+        ...(total > stories.length ? { note: `Showing the newest ${stories.length} of ${total}. Use story_stats for figures over all of them.` } : {}),
         filters: { watchlist: list?.name ?? "All companies", company: company?.term, keyword: f.matched, query: f.q, days: f.days, sentiment },
         ...defaultNote(choice),
-        count: stories.length, stories,
+        stories,
+      };
+    }
+    case "story_stats": {
+      const company = await findCompany(ds, str(args, "company"));
+      const choice = company && !str(args, "watchlist") ? { list: null, fromDefault: null } : await chooseList(ds, str(args, "watchlist"));
+      const list = choice.list;
+      const sentiment = str(args, "sentiment");
+      if (sentiment && !["positive", "neutral", "negative"].includes(sentiment)) throw new ToolError("sentiment must be positive, neutral or negative");
+      const days = int(args, "days", 7, 1, 365);
+      const s = await ds.storyStats({ days, watchlist_id: list?.id, keyword_id: company?.id, sentiment, q: str(args, "query") });
+      return {
+        filters: { watchlist: list?.name ?? "All companies", company: company?.term, query: str(args, "query"), days, sentiment },
+        ...defaultNote(choice),
+        total: s.total, unread: s.unread,
+        by_channel: s.by_source, by_company: s.by_keyword, by_sentiment: s.by_sentiment, top_outlets: s.top_outlets,
+        per_day_utc: s.daily,
       };
     }
     case "list_companies": {
@@ -235,7 +290,7 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
     case "run_watchlist_and_email": {
       const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
       if (!list) {
-        throw new ToolError("Name the watchlist to run (there's no default watchlist to fall back on). Use list_watchlists to see them.");
+        throw new ToolError("Name the watchlist to run: the default is all companies, and a run needs one watchlist. Use list_watchlists to see them.");
       }
       const days = int(args, "days", 1, 1, 30);
       const r = await ds.requestRun(list.id, days);
@@ -266,6 +321,7 @@ async function handleOne(msg: Rpc, ds: DataSource): Promise<unknown | null> {
         serverInfo: SERVER_INFO,
         instructions: "REstack Forecaster tracks stories that name watchlist companies together with deal keywords " +
           "(acquisition, merger, funding…). Start with list_watchlists, then watchlist_overview or search_stories. " +
+          "For counts and breakdowns use story_stats: it gives the same numbers as the dashboard. " +
           "When the person doesn't name a watchlist, leave the watchlist argument out: the tools then use their default " +
           'watchlist (say which one you used). Pass watchlist "all" for every company. ' +
           "Always give story links (url) when citing stories. run_watchlist_and_email starts a fresh collection and " +

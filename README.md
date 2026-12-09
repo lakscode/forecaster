@@ -166,6 +166,7 @@ Migration `20261209000011_watchlist_schedule_email.sql` adds the schedule and re
 ## Logs and errors
 
 - **Logs tab:** collector activity from the last 30 days. It covers run start and finish, failed searches and feeds, channels skipped for missing keys, save errors, webhook results, and sign-ins refused because the cron secret doesn't match. You can filter by level, run or text, and click an entry to see its details. Settings > Recent runs has a **Logs** link for each run.
+- **Settings changes (audit trail):** every change to Settings, watchlists and their companies, keywords and companies, channels, sites, team members and Claude tokens is logged with who made it and what changed (before → after), whether it was made in the dashboard, in the SQL editor or by a function. Choose **Settings changes** in the Logs tab filter. Open an entry to see the full details. The webhook URL and token hashes are never shown. Clearing collected data keeps these entries. Migration `20261209000018_audit_settings_changes.sql` adds them.
 - **Function logs:** the same entries, plus per-search debug lines, go to Supabase Dashboard > Edge Functions > collect > Logs as JSON.
 - **Dashboard errors** appear in a red banner that stays until you dismiss it. The banner says what failed and why, and has a *Technical details* section with the Postgres error code or HTTP status. Common causes get a plain explanation: the function isn't deployed, the session has expired, or you don't have permission. Each error is also written to the browser console.
 - **Problem runs:** if the last run failed, finished with errors or was interrupted, a notice appears on the Dashboard with a link to that run's logs.
@@ -198,9 +199,9 @@ The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, c
 
 1. **Your default**, if you set one. Choose a list in Settings > Connect Claude and click **Use as my default**. This is the same default as **☆ Make default** on the Watchlist tab.
 2. **Otherwise the team default.** An admin sets it in the same place with **Use as team default**. GitHub requests use it unless the commenter's email belongs to a member who has their own default.
-3. **Otherwise all companies.**
+3. **Otherwise the first watchlist** in name order, the same list the dashboard opens on when nothing is chosen.
 
-Claude says which default it used. To look across every company, name "all" (*"…across all watchlists"*). Naming a company searches that company on every list. A run needs a watchlist, either named or a default. Migration `20261209000017_team_default_watchlist.sql` adds the team default.
+Claude says which default it used. To look across every company, name "all" (*"…across all watchlists"*). Naming a company searches that company on every list. For counts and breakdowns, Claude uses the `story_stats` tool, which gives the same figures as the dashboard for the same filters. Story searches report the full total, not just the page returned. Migration `20261209000017_team_default_watchlist.sql` adds the team default.
 
 **Run a watchlist and email me.** Claude can also start a run of one watchlist and email you a digest of its stories (for example *"Run the US and Canada watchlist and email me the last 3 days"*). This works only if the **allowed email domain** is set in Settings and your email is in that domain. The digest always goes to the person asking, never to another address. The list's usual recipients also get their normal email when the run finishes. The run appears in Settings > Recent runs as *claude*, with who asked.
 

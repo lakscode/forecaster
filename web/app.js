@@ -1219,7 +1219,7 @@ function renderClaudeDefault() {
     ? `Claude uses your default, "${mine}", when you don't name a watchlist.${teamName ? ` The team default is "${teamName}".` : ""}`
     : teamName
       ? `You have no default, so Claude uses the team default, "${teamName}", when you don't name a watchlist.`
-      : "No default is set, so Claude looks at all companies when you don't name a watchlist.";
+      : `No default is set, so Claude uses the first watchlist${watch.lists[0] ? `, "${watch.lists[0].name}"` : ""}, when you don't name one.`;
   $("#claude-default-mine").textContent = watch.defaultId && watch.defaultId === sel.value ? "Clear my default" : "Use as my default";
   $("#claude-default-team").textContent = team && team === sel.value ? "Clear team default" : "Use as team default";
 }
@@ -1694,6 +1694,8 @@ async function loadLogs(append) {
   if (level === "warn") q = q.in("level", ["warn", "error"]);
   if (level === "error") q = q.eq("level", "error");
   if ($("#log-run").value) q = q.eq("run_id", Number($("#log-run").value));
+  if ($("#log-kind").value === "settings") q = q.eq("source", "settings");
+  if ($("#log-kind").value === "collector") q = q.neq("source", "settings");
   const text = $("#log-q").value.trim();
   if (text) q = q.ilike("message", `%${text.replace(/[%_\\]/g, (c) => "\\" + c)}%`);
   const rows = must(await q);
@@ -1701,7 +1703,7 @@ async function loadLogs(append) {
     <tr class="log-row" data-id="${l.id}">
       <td class="when" title="${esc(l.created_at)}">${new Date(l.created_at).toLocaleString()}</td>
       <td><span class="pill lvl-${esc(l.level)}">${esc(l.level)}</span></td>
-      <td>${esc(l.source === "run" || l.source.includes(":") ? l.source : sourceLabel(l.source))}</td>
+      <td>${esc(l.source === "settings" ? "Settings change" : l.source === "run" || l.source.includes(":") ? l.source : sourceLabel(l.source))}</td>
       <td>${esc(l.message)}</td>
       <td class="num">${l.run_id ? `#${l.run_id}` : ""}</td>
     </tr>
@@ -1720,7 +1722,7 @@ $("#log-list").addEventListener("click", (e) => {
   const row = e.target.closest(".log-row");
   if (row) { const d = $(`.log-details[data-for="${row.dataset.id}"]`); d.hidden = !d.hidden; }
 });
-["#log-level", "#log-run"].forEach((sel) => $(sel).addEventListener("change", guard(() => loadLogs(false), "load logs")));
+["#log-level", "#log-kind", "#log-run"].forEach((sel) => $(sel).addEventListener("change", guard(() => loadLogs(false), "load logs")));
 let logTimer;
 $("#log-q").addEventListener("input", () => { clearTimeout(logTimer); logTimer = setTimeout(guard(() => loadLogs(false), "search logs"), 300); });
 $("#log-refresh").addEventListener("click", guard(() => loadLogs(false), "load logs"));

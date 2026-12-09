@@ -71,15 +71,25 @@ function dataSource(db: SupabaseClient, caller: Caller): DataSource {
     },
     async mentions(f, limit) {
       const { matched, ...filter } = f;
-      let q = db.rpc("filtered_mentions", { f: filter })
+      // Same RPC and order as the dashboard's story list.
+      let q = db.rpc("filtered_mentions", { f: filter }, { count: "exact" })
         .select("title, url, source, source_name, published_at, fetched_at, sentiment_label, matched, snippet, starred, keywords(term)");
       if (matched) q = q.contains("matched", [matched]);
-      const rows = must(await q.order("ts", { ascending: false }).limit(limit)) as Array<Record<string, any>>;
-      return rows.map((m): Story => ({
+      const { data, error, count } = await q.order("ts", { ascending: false }).order("id", { ascending: false }).limit(limit);
+      if (error) throw new Error(error.message);
+      const rows = (data ?? []) as Array<Record<string, any>>;
+      const stories = rows.map((m): Story => ({
         title: m.title, url: m.url, company: m.keywords?.term ?? "", source: BY_KEY.get(m.source)?.label ?? m.source,
         outlet: m.source_name, published_at: m.published_at, collected_at: m.fetched_at, sentiment: m.sentiment_label,
         keywords: m.matched ?? [], snippet: m.snippet, starred: m.starred,
       }));
+      return { stories, total: count ?? stories.length };
+    },
+    async storyStats(f) {
+      const s = must(await db.rpc("mention_stats", { f })) as Record<string, any>;
+      const label = (rows: Array<{ source: string; n: number }>) =>
+        (rows ?? []).map((r) => ({ channel: BY_KEY.get(r.source)?.label ?? r.source, n: r.n }));
+      return { ...s, by_source: label(s.by_source), by_keyword: (s.by_keyword ?? []).map((r: any) => ({ company: r.keyword, n: r.n })) };
     },
     async runs(limit) {
       const rows = must(await db.from("runs")

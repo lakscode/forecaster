@@ -18,11 +18,12 @@ function fakeData(def: Awaited<ReturnType<DataSource["defaultWatchlist"]>> = { i
     ],
     keywords: async () => [{ term: "acquisition", enabled: true, exclude: "" }],
     watchlistStats: async () => [{ term: "Welltower", mentions: 4, previous: 2, keywords: [{ term: "acquisition", n: 3 }] }],
+    storyStats: async (f) => ({ total: 42, unread: 5, by_source: [], by_keyword: [], by_sentiment: [], top_outlets: [], daily: [], f }),
     mentions: async (f, limit) => {
       asked.push({ f, limit });
-      return [{ title: "Welltower to acquire portfolio", url: "https://n.example/1", company: "Welltower", source: "Google News",
+      return { total: 143, stories: [{ title: "Welltower to acquire portfolio", url: "https://n.example/1", company: "Welltower", source: "Google News",
         outlet: "Reuters", published_at: null, collected_at: "2026-12-09T00:00:00Z", sentiment: "positive",
-        keywords: ["acquisition"], snippet: "", starred: false }];
+        keywords: ["acquisition"], snippet: "", starred: false }] };
     },
     runs: async () => [],
     defaultWatchlist: async () => def,
@@ -51,7 +52,7 @@ test("tools/list lists the tools with input schemas; only the run tool changes a
   const { ds } = fakeData();
   const r = (await handleMcp({ jsonrpc: "2.0", id: 3, method: "tools/list" }, ds)) as any;
   assert.deepEqual(r.result.tools.map((t: any) => t.name),
-    ["list_watchlists", "watchlist_overview", "search_stories", "list_companies", "list_keywords", "recent_runs", "run_watchlist_and_email"]);
+    ["list_watchlists", "watchlist_overview", "search_stories", "story_stats", "list_companies", "list_keywords", "recent_runs", "run_watchlist_and_email"]);
   for (const t of TOOLS) {
     assert.equal(t.inputSchema.type, "object");
     assert.equal(t.annotations.readOnlyHint, t.name !== "run_watchlist_and_email");
@@ -68,8 +69,9 @@ test("run_watchlist_and_email resolves the list, clamps days and reports who get
   const refused = await call(ds, "run_watchlist_and_email", { watchlist: "Real estate companies" });
   assert.equal(refused.result.isError, true);
   assert.match(refused.result.content[0].text, /@restack\.com/);
-  const unnamed = await call(ds, "run_watchlist_and_email", {});
+  const unnamed = await call(ds, "run_watchlist_and_email", {}); // no default: the first list (id 1, refused by the fake)
   assert.equal(unnamed.result.isError, true);
+  assert.deepEqual(runs.at(-1), { watchlistId: 1, days: 1 });
 });
 
 test("checkRequesterEmail allows only addresses exactly in the allowed domain", () => {
@@ -143,15 +145,31 @@ test("tools fall back to the default watchlist when none is named, and say so", 
   assert.deepEqual(runs, [{ watchlistId: 3, days: 1 }]);
 });
 
-test("with no default, unnamed lists mean all companies and a run needs a name", async () => {
+test("with no default the first watchlist by name is used; a default of all means every company", async () => {
   const { ds, runs } = fakeData();
   const companies = await call(ds, "list_companies");
-  assert.equal(companies.result.structuredContent.count, 3);
+  assert.equal(companies.result.structuredContent.watchlist, "Real estate companies"); // first in the order given
+  assert.match(companies.result.structuredContent.used_default, /first watchlist/);
+  await call(ds, "run_watchlist_and_email", {});
+  assert.deepEqual(runs, [{ watchlistId: 1, days: 1 }]);
+  const everyone = fakeData({ id: "all", source: "yours" });
+  assert.equal((await call(everyone.ds, "list_companies")).result.structuredContent.count, 3);
+  const r = await call(everyone.ds, "run_watchlist_and_email", {});
+  assert.equal(r.result.isError, true);
+  assert.equal(everyone.runs.length, 0);
   const team = fakeData({ id: 1, source: "team" });
   const overview = await call(team.ds, "watchlist_overview");
   assert.equal(overview.result.structuredContent.watchlist, "Real estate companies");
   assert.match(overview.result.structuredContent.used_default, /team's default/);
-  const r = await call(ds, "run_watchlist_and_email", {});
-  assert.equal(r.result.isError, true);
-  assert.equal(runs.length, 0);
+});
+
+test("search_stories reports the full total and story_stats gives the dashboard figures", async () => {
+  const { ds } = fakeData({ id: 3, source: "yours" });
+  const r = await call(ds, "search_stories", {});
+  assert.equal(r.result.structuredContent.total_matching, 143);
+  assert.equal(r.result.structuredContent.showing, 1);
+  assert.match(r.result.structuredContent.note, /newest 1 of 143/);
+  const st = await call(ds, "story_stats", { days: 30 });
+  assert.equal(st.result.structuredContent.total, 42);
+  assert.equal(st.result.structuredContent.filters.watchlist, "Real Estate - US and Canada");
 });
