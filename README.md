@@ -25,11 +25,12 @@ supabase db push
 cp supabase/functions/.env.example supabase/functions/.env   # then edit it
 supabase secrets set --env-file supabase/functions/.env
 
-# 3. Deploy the collector
+# 3. Deploy the collector and the Claude connector
 supabase functions deploy collect --no-verify-jwt
+supabase functions deploy mcp --no-verify-jwt
 ```
 
-The same steps are available as npm scripts: `npm run link`, `npm run db:push`, `npm run secrets:set`, `npm run functions:deploy` (or `npm run deploy` for the database and the function together).
+The same steps are available as npm scripts: `npm run link`, `npm run db:push`, `npm run secrets:set`, `npm run functions:deploy` (or `npm run deploy` for the database and both functions together).
 
 4. **Turn on the schedule.** After you sign in as admin, go to Settings > Schedule and click **Turn on the scheduler**. Choose *Every few minutes* or *Daily at set times* in your time zone. The scheduler's shared secret is generated inside the database, so you no longer need to set `CRON_SECRET` or run `supabase/setup/vault.sql`.
 5. **Configure Auth.** In the Dashboard, go to Authentication > URL Configuration. Set the Site URL to wherever the dashboard will be hosted (for local use, `http://127.0.0.1:3000`). Leave **Confirm email** on, because the email-domain auto-approval below depends on it.
@@ -167,19 +168,48 @@ Migration `20261209000011_watchlist_schedule_email.sql` adds the schedule and re
 - **Dashboard errors** appear in a red banner that stays until you dismiss it. The banner says what failed and why, and has a *Technical details* section with the Postgres error code or HTTP status. Common causes get a plain explanation: the function isn't deployed, the session has expired, or you don't have permission. Each error is also written to the browser console.
 - **Problem runs:** if the last run failed, finished with errors or was interrupted, a notice appears on the Dashboard with a link to that run's logs.
 
+## Using with Claude
+
+### Claude Code on this repository
+
+- `CLAUDE.md` tells Claude Code how the project is laid out, which commands to run and which rules to follow (append-only migrations, no secrets in `web/`, ask before deploying).
+- `.github/workflows/test.yml` runs `npm test` and `node --check web/app.js` on every pull request and every push to `master`.
+- `.github/workflows/claude.yml` lets you mention `@claude` in an issue or pull request comment to have Claude answer, review or make the change on a branch. To turn it on:
+  1. Install the [Claude GitHub App](https://github.com/apps/claude) on the repository (or run `/install-github-app` in Claude Code).
+  2. In the repository's Settings > Secrets and variables > Actions, add an `ANTHROPIC_API_KEY` secret.
+- To use Claude Code on the web (claude.ai/code), the Claude GitHub App must have access to the repository so it shows up in the repository picker.
+
+### Claude connector for Forecaster data
+
+The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, companies, keywords and recent runs. It can't change anything.
+
+1. In the dashboard, go to Settings > Connect Claude, enter a name (for example *My laptop*) and click **Create token**. Copy the token straight away. It is shown only once and is stored only as a hash.
+2. Add the connector:
+   - **Claude Code:** run the command shown under the token:
+     ```bash
+     claude mcp add --transport http restack-forecaster https://<project-ref>.supabase.co/functions/v1/mcp --header "Authorization: Bearer fc_…"
+     ```
+   - **Claude Desktop:** paste the JSON shown under the token into `claude_desktop_config.json`. It uses `npx mcp-remote`, so Node must be installed.
+3. Ask Claude things like *"What acquisition news came up for the Real estate watchlist this week?"*
+
+A token works only while its owner is still a team member. Revoke a token from the same card. Each person can have up to 20 active tokens. Custom connectors on claude.ai (web) need OAuth sign-in, which this connector doesn't support yet. Use Claude Code or Claude Desktop instead.
+
+Migration `20261209000014_api_tokens.sql` adds the token table and functions.
+
 ## Development
 
 ```
 supabase/
   migrations/…_init.sql      schema, RLS, RPCs (filtered_mentions, mention_stats, mark_mentions_read), cron job
-  functions/collect/index.ts HTTP entry: auth, cron check, Supabase-backed store
-  functions/_shared/         dependency-free logic: collectors, feed parser, runner, text utilities
+  functions/collect/index.ts HTTP entry: auth, cron check, Supabase-backed store, email actions
+  functions/mcp/index.ts     Claude connector: API-token auth, read-only tools
+  functions/_shared/         dependency-free logic: collectors, feed parser, runner, text, email, MCP
   setup/vault.sql            one-time schedule secrets
 web/                         static dashboard (index.html, app.js, styles.css, config.js)
-tests/collect.test.ts        unit and run tests for the shared logic
+tests/                       unit and run tests for the shared logic (collect, mcp)
 legacy/python/               the earlier self-hosted FastAPI version (no longer used)
 ```
 
-- `npm test` runs the tests with Node 22.18 or later, which runs TypeScript directly. You don't need to install anything.
+- `npm test` runs the tests with Node 23.6 or later (CI uses Node 24), which runs TypeScript directly. You don't need to install anything.
 - To add a channel, add a `Collector` in `functions/_shared/collectors.ts`, register it in `COLLECTORS`, and add its key to the `sources` seed in a new migration.
 - Sentiment comes from a small word-list scorer with negation handling. It is good enough for sorting a feed but is not a substitute for a model.

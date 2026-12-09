@@ -420,3 +420,9 @@ enabled = true
 # pg_cron calls this function with a shared secret (x-cron-secret) instead of a JWT;
 # user requests are verified inside the function.
 verify_jwt = false
+
+[functions.mcp]
+enabled = true
+# Claude connects with a Forecaster API token (Authorization: Bearer fc_…), not a Supabase JWT;
+# the token is verified inside the function.
+verify_jwt = false

@@ -1139,6 +1139,7 @@ async function loadSettings() {
   fillSchedule(settings);
   loadSchedulerStatus().catch((err) => showError(err, "check the scheduler"));
   loadEmailSettings().catch((err) => showError(err, "load the email settings"));
+  loadTokens().catch((err) => showError(err, "load your Claude tokens"));
   $$(".admin-only").forEach((el) => (el.hidden = !isAdmin()));
   $(".admin-note").hidden = isAdmin();
   $("#member-list").innerHTML = members.map((m) => `
@@ -1162,6 +1163,63 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
   setTimeout(() => ($("#settings-msg").textContent = ""), 2500);
   renderRunStatus();
 }, "save settings"));
+
+// ------------------------------------------------------------------ connect Claude (MCP tokens)
+const mcpUrl = () => `${cfg.supabaseUrl.replace(/\/$/, "")}/functions/v1/mcp`;
+
+async function loadTokens() {
+  const rows = must(await sb.from("api_tokens").select("id, name, prefix, created_at, last_used_at, revoked_at")
+    .eq("user_id", state.user.id).order("created_at", { ascending: false }));
+  $("#token-list").innerHTML = rows.map((t) => `
+    <tr data-id="${t.id}" class="${t.revoked_at ? "revoked" : ""}">
+      <td><b>${esc(t.name)}</b><div class="muted small"><code>${esc(t.prefix)}…</code></div></td>
+      <td>${new Date(t.created_at).toLocaleDateString()}</td>
+      <td>${t.revoked_at ? `Revoked ${new Date(t.revoked_at).toLocaleDateString()}` : t.last_used_at ? timeAgo(t.last_used_at) : '<span class="muted">Never</span>'}</td>
+      <td>${t.revoked_at ? "" : '<button class="btn danger token-revoke">Revoke</button>'}</td>
+    </tr>`).join("") || `<tr><td colspan="4" class="empty">No tokens yet.</td></tr>`;
+  $("#mcp-url").textContent = mcpUrl();
+}
+
+$("#token-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const name = new FormData(e.target).get("name").trim();
+  if (!name) throw new AppError("Give the token a name, e.g. the computer it's for.");
+  const t = must(await sb.rpc("create_api_token", { p_name: name }));
+  e.target.reset();
+  const url = mcpUrl();
+  $("#token-value").textContent = t.token;
+  $("#token-cmd-code").textContent = `claude mcp add --transport http restack-forecaster ${url} --header "Authorization: Bearer ${t.token}"`;
+  $("#token-cmd-desktop").textContent = JSON.stringify({
+    "restack-forecaster": {
+      command: "npx",
+      args: ["-y", "mcp-remote", url, "--header", "Authorization:${FORECASTER_AUTH}"],
+      env: { FORECASTER_AUTH: `Bearer ${t.token}` },
+    },
+  }, null, 2);
+  $("#token-new").hidden = false;
+  await loadTokens();
+}, "create the token"));
+
+$("#token-list").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr?.dataset.id || !e.target.classList.contains("token-revoke")) return;
+  if (!confirm("Revoke this token? Claude connections using it stop working immediately.")) return;
+  must(await sb.rpc("revoke_api_token", { p_id: Number(tr.dataset.id) }));
+  $("#token-new").hidden = true;
+  await loadTokens();
+  toast("Token revoked");
+}, "revoke the token"));
+
+$("#claude-card").addEventListener("click", async (e) => {
+  const id = e.target.dataset?.copy;
+  if (!id) return;
+  try {
+    await navigator.clipboard.writeText($(`#${id}`).textContent);
+    toast("Copied");
+  } catch {
+    toast("Couldn't copy automatically; select the text and copy it.");
+  }
+});
 
 // ------------------------------------------------------------------ email (Microsoft 365)
 async function loadEmailSettings() {

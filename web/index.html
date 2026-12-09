@@ -329,6 +329,25 @@
         </fieldset>
       </form>
     </div>
+    <div class="card" id="claude-card">
+      <h3>Connect Claude</h3>
+      <p class="muted">Ask Claude about your watchlists, for example <i>"What acquisition news was there this week on the US and Canada watchlist?"</i>. Claude reads Forecaster data through a connector; it can't change anything. Create a personal token, then add the connector in Claude with it.</p>
+      <form id="token-form" class="row-form">
+        <input name="name" placeholder="Token name, e.g. Claude Code on my laptop" required maxlength="80">
+        <button class="btn primary">Create token</button>
+      </form>
+      <div id="token-new" class="token-new" hidden>
+        <b>Copy your token now. It won't be shown again.</b>
+        <div class="copy-row"><code id="token-value"></code><button type="button" class="btn" data-copy="token-value">Copy</button></div>
+        <p class="small">Claude Code (terminal):</p>
+        <div class="copy-row"><code id="token-cmd-code"></code><button type="button" class="btn" data-copy="token-cmd-code">Copy</button></div>
+        <p class="small">Claude Desktop (Settings &gt; Developer &gt; Edit config), add to <code>mcpServers</code>:</p>
+        <div class="copy-row"><pre id="token-cmd-desktop"></pre><button type="button" class="btn" data-copy="token-cmd-desktop">Copy</button></div>
+        <p class="muted small">Keep the token private: anyone with it can read Forecaster data as you. Revoke it below if it leaks. Connector address: <code id="mcp-url"></code></p>
+      </div>
+      <table class="tbl"><thead><tr><th>Token</th><th>Created</th><th>Last used</th><th></th></tr></thead>
+        <tbody id="token-list"></tbody></table>
+    </div>
     <div class="card" id="email-card">
       <div class="card-head"><h3>Email (Microsoft 365)</h3><span id="email-state"></span></div>
       <p class="muted">Watchlist digests are sent from a restack.com mailbox through Microsoft 365. A Microsoft 365 admin registers an app once (Entra admin center &gt; App registrations, Microsoft Graph <b>Mail.Send</b> application permission with admin consent, and a client secret); then paste the details here. The client secret is stored encrypted and is never shown again.</p>

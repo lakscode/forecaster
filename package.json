@@ -8,7 +8,10 @@
     "link": "supabase link",
     "db:push": "supabase db push",
     "secrets:set": "supabase secrets set --env-file supabase/functions/.env",
-    "functions:deploy": "supabase functions deploy collect --no-verify-jwt",
-    "deploy": "supabase db push && supabase functions deploy collect --no-verify-jwt"
+    "functions:deploy": "supabase functions deploy collect --no-verify-jwt && supabase functions deploy mcp --no-verify-jwt",
+    "deploy": "supabase db push && npm run functions:deploy"
+  },
+  "engines": {
+    "node": ">=23.6"
   }
 }
