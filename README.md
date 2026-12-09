@@ -194,6 +194,14 @@ The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, c
    - **Claude Desktop:** paste the JSON shown under the token into `claude_desktop_config.json`. It uses `npx mcp-remote`, so Node must be installed.
 3. Ask Claude things like *"What acquisition news came up for the Real estate watchlist this week?"*
 
+**Default watchlist for Claude.** When a prompt doesn't name a watchlist (*"Any acquisition news this week?"*), Claude uses a default:
+
+1. **Your default**, if you set one. Choose a list in Settings > Connect Claude and click **Use as my default**. This is the same default as **☆ Make default** on the Watchlist tab.
+2. **Otherwise the team default.** An admin sets it in the same place with **Use as team default**. GitHub requests use it unless the commenter's email belongs to a member who has their own default.
+3. **Otherwise all companies.**
+
+Claude says which default it used. To look across every company, name "all" (*"…across all watchlists"*). Naming a company searches that company on every list. A run needs a watchlist, either named or a default. Migration `20261209000017_team_default_watchlist.sql` adds the team default.
+
 **Run a watchlist and email me.** Claude can also start a run of one watchlist and email you a digest of its stories (for example *"Run the US and Canada watchlist and email me the last 3 days"*). This works only if the **allowed email domain** is set in Settings and your email is in that domain. The digest always goes to the person asking, never to another address. The list's usual recipients also get their normal email when the run finishes. The run appears in Settings > Recent runs as *claude*, with who asked.
 
 **From GitHub (@claude).** An admin can let the `@claude` GitHub Action do the same for whoever comments:

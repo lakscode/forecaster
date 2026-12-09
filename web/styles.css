@@ -273,6 +273,8 @@ optgroup { font-style: normal; font-weight: 600; }
 .list-tags { margin-top: 3px; display: flex; flex-wrap: wrap; gap: 4px; }
 .filters .wl-filter { font-weight: 600; max-width: 280px; }
 .wl-pick .check { display: inline-flex; align-items: center; gap: 6px; }
+.claude-default { margin: 4px 0 14px; }
+.claude-default select { min-width: 240px; }
 .wl-default.on { color: var(--brand); border-color: var(--brand); font-weight: 600; }
 .wl-pick .switch { display: inline-block; }
 .pill.match { background: transparent; border: 1px solid var(--border); color: var(--text-secondary); }

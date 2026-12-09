@@ -8,7 +8,7 @@ const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 export interface Watchlist {
   id: number; name: string; description: string; enabled: boolean; companies: number;
-  schedule: string; recipients: number; last_email_at: string | null;
+  schedule: string; recipients: number; last_email_at: string | null; is_default?: boolean;
 }
 export interface Company { id: number; term: string; category: string; ticker: string; region: string; enabled: boolean; lists: number[] }
 export interface MentionFilter {
@@ -25,6 +25,11 @@ export interface DataSource {
   watchlistStats(watchlistId: number | null, days: number): Promise<Array<Record<string, unknown>>>;
   mentions(f: MentionFilter, limit: number): Promise<Story[]>;
   runs(limit: number): Promise<Array<Record<string, unknown>>>;
+  /**
+   * The list to use when a prompt names none: the asker's own default, else the team default.
+   * A watchlist id, "all" (every company) or null (no default: every company).
+   */
+  defaultWatchlist(): Promise<{ id: number | "all" | null; source: "yours" | "team" | "none" }>;
   /** Start a run of one list and email its stories from the last `days` to the requester. Throws ToolError when refused. */
   requestRun(watchlistId: number, days: number): Promise<{ run_id: number; email_to: string }>;
 }
@@ -40,10 +45,26 @@ const int = (a: Args, k: string, def: number, min: number, max: number) => {
   return Math.min(max, Math.max(min, Math.round(n)));
 };
 
+const ALL = ["all", "all companies", "all watchlists", "everything", "*"];
+
+/** A named list, or the default when no name is given. `fromDefault` says the default was used. */
+interface ListChoice { list: Watchlist | null; fromDefault: "yours" | "team" | null }
+
+async function chooseList(ds: DataSource, ref: string | undefined): Promise<ListChoice> {
+  if (ref) return { list: await findList(ds, ref), fromDefault: null };
+  const d = await ds.defaultWatchlist();
+  if (typeof d.id !== "number") return { list: null, fromDefault: d.source === "none" ? null : d.source };
+  const list = (await ds.watchlists()).find((l) => l.id === d.id) ?? null;
+  return { list, fromDefault: list && d.source !== "none" ? d.source : null };
+}
+const defaultNote = (c: ListChoice) =>
+  c.fromDefault ? { used_default: `${c.fromDefault === "yours" ? "Your" : "The team's"} default watchlist (no watchlist was named)` } : {};
+
 async function findList(ds: DataSource, ref: string | undefined): Promise<Watchlist | null> {
   if (!ref) return null;
-  const lists = await ds.watchlists();
   const r = ref.toLowerCase();
+  if (ALL.includes(r)) return null;
+  const lists = await ds.watchlists();
   const hit = lists.find((l) => String(l.id) === ref) ?? lists.find((l) => l.name.toLowerCase() === r);
   if (hit) return hit;
   const partial = lists.filter((l) => l.name.toLowerCase().includes(r));
@@ -66,7 +87,7 @@ async function findCompany(ds: DataSource, ref: string | undefined): Promise<Com
     : `No tracked company called "${ref}". Use list_companies to see them.`);
 }
 
-const listArg = { type: "string", description: "Watchlist name (or id). Omit for all companies." };
+const listArg = { type: "string", description: 'Watchlist name (or id). Omit to use the default watchlist; "all" for every company.' };
 const daysArg = (def: number) => ({ type: "integer", minimum: 1, maximum: 365, default: def, description: "How many days back" });
 
 interface Tool {
@@ -79,7 +100,8 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
   {
     name: "list_watchlists",
     title: "List watchlists",
-    description: "All watchlists with their company count, whether they are active, their schedule and email recipients count.",
+    description: "All watchlists with their company count, whether they are active, their schedule and email recipients " +
+      "count. is_default marks the list used when a prompt doesn't name one.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
   {
@@ -148,10 +170,9 @@ export const TOOLS: Tool[] = [...READ_TOOLS.map((t) => ({ ...t, annotations: { r
   inputSchema: {
     type: "object",
     properties: {
-      watchlist: { type: "string", description: "Watchlist name (or id)" },
+      watchlist: { type: "string", description: "Watchlist name (or id). Omit to use the default watchlist." },
       days: { type: "integer", minimum: 1, maximum: 30, default: 1, description: "Stories from how many days back to put in the email" },
     },
-    required: ["watchlist"],
     additionalProperties: false,
   },
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
@@ -159,14 +180,20 @@ export const TOOLS: Tool[] = [...READ_TOOLS.map((t) => ({ ...t, annotations: { r
 
 export async function callTool(ds: DataSource, name: string, args: Args = {}): Promise<unknown> {
   switch (name) {
-    case "list_watchlists":
-      return { watchlists: await ds.watchlists() };
+    case "list_watchlists": {
+      const [lists, d] = await Promise.all([ds.watchlists(), ds.defaultWatchlist()]);
+      const def = typeof d.id === "number" ? lists.find((l) => l.id === d.id) : undefined;
+      return {
+        default_watchlist: def ? `${def.name} (${d.source === "yours" ? "your default" : "team default"})` : "All companies",
+        watchlists: lists.map((l) => ({ ...l, is_default: l.id === def?.id })),
+      };
+    }
     case "watchlist_overview": {
-      const list = await findList(ds, str(args, "watchlist"));
+      const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
       const days = int(args, "days", 30, 1, 365), limit = int(args, "limit", 25, 1, 200);
       const rows = await ds.watchlistStats(list?.id ?? null, days);
       return {
-        watchlist: list?.name ?? "All companies", days, companies_total: rows.length,
+        watchlist: list?.name ?? "All companies", ...defaultNote(choice), days, companies_total: rows.length,
         stories_total: rows.reduce((a, r) => a + Number(r.mentions ?? 0), 0),
         companies: rows.slice(0, limit).map((r) => ({
           company: r.term, ticker: r.ticker, category: r.category, region: r.region, active: r.enabled,
@@ -176,8 +203,10 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       };
     }
     case "search_stories": {
-      const list = await findList(ds, str(args, "watchlist"));
       const company = await findCompany(ds, str(args, "company"));
+      // A named company searches that company wherever it's listed; otherwise the (default) list applies.
+      const choice = company && !str(args, "watchlist") ? { list: null, fromDefault: null } : await chooseList(ds, str(args, "watchlist"));
+      const list = choice.list;
       const sentiment = str(args, "sentiment");
       if (sentiment && !["positive", "neutral", "negative"].includes(sentiment)) throw new ToolError("sentiment must be positive, neutral or negative");
       const f: MentionFilter = {
@@ -187,28 +216,31 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       const limit = int(args, "limit", 20, 1, 50);
       const stories = await ds.mentions(f, limit);
       return {
-        filters: { watchlist: list?.name, company: company?.term, keyword: f.matched, query: f.q, days: f.days, sentiment },
+        filters: { watchlist: list?.name ?? "All companies", company: company?.term, keyword: f.matched, query: f.q, days: f.days, sentiment },
+        ...defaultNote(choice),
         count: stories.length, stories,
       };
     }
     case "list_companies": {
-      const list = await findList(ds, str(args, "watchlist"));
+      const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
       const all = await ds.companies();
       const companies = (list ? all.filter((c) => c.lists.includes(list.id)) : all)
         .map(({ term, category, ticker, region, enabled }) => ({ company: term, category, ticker, region, active: enabled }));
-      return { watchlist: list?.name ?? "All companies", count: companies.length, companies };
+      return { watchlist: list?.name ?? "All companies", ...defaultNote(choice), count: companies.length, companies };
     }
     case "list_keywords":
       return { keywords: await ds.keywords() };
     case "recent_runs":
       return { runs: await ds.runs(int(args, "limit", 5, 1, 20)) };
     case "run_watchlist_and_email": {
-      const list = await findList(ds, str(args, "watchlist"));
-      if (!list) throw new ToolError("Name the watchlist to run. Use list_watchlists to see them.");
+      const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
+      if (!list) {
+        throw new ToolError("Name the watchlist to run (there's no default watchlist to fall back on). Use list_watchlists to see them.");
+      }
       const days = int(args, "days", 1, 1, 30);
       const r = await ds.requestRun(list.id, days);
       return {
-        started: true, run_id: r.run_id, watchlist: list.name, email_to: r.email_to, days,
+        started: true, run_id: r.run_id, watchlist: list.name, ...defaultNote(choice), email_to: r.email_to, days,
         message: `Collecting "${list.name}" now. When the run finishes (usually a few minutes), a digest of its stories ` +
           `from the last ${days === 1 ? "24 hours" : `${days} days`} goes to ${r.email_to}. Use recent_runs to follow it.`,
       };
@@ -234,6 +266,8 @@ async function handleOne(msg: Rpc, ds: DataSource): Promise<unknown | null> {
         serverInfo: SERVER_INFO,
         instructions: "REstack Forecaster tracks stories that name watchlist companies together with deal keywords " +
           "(acquisition, merger, funding…). Start with list_watchlists, then watchlist_overview or search_stories. " +
+          "When the person doesn't name a watchlist, leave the watchlist argument out: the tools then use their default " +
+          'watchlist (say which one you used). Pass watchlist "all" for every company. ' +
           "Always give story links (url) when citing stories. run_watchlist_and_email starts a fresh collection and " +
           "emails the requester; use it only when the person asks for a run or an email.",
       });

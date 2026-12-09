@@ -578,13 +578,15 @@ function renderListPickers() {
   $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect the companies on every active watchlist";
   $("#w-add-target").textContent = l ? `to "${l.name}"` : "";
   const isDefault = watch.defaultId === watch.listId;
-  const btn = $("#wl-default");
-  btn.textContent = isDefault ? "★ Default" : "☆ Make default";
-  btn.classList.toggle("on", isDefault);
-  btn.setAttribute("aria-pressed", String(isDefault));
-  btn.title = isDefault
-    ? "This list opens when you sign in. Click to stop using a default."
-    : `Open ${l ? `"${l.name}"` : "all watchlists"} on the Dashboard and Watchlist tabs whenever you sign in`;
+  for (const btn of [$("#wl-default"), $("#f-default")]) {
+    btn.textContent = isDefault ? "★ Default" : "☆ Make default";
+    btn.classList.toggle("on", isDefault);
+    btn.setAttribute("aria-pressed", String(isDefault));
+    btn.title = isDefault
+      ? "Your default: it opens when you sign in, and Claude uses it when a prompt names no watchlist. Click to clear."
+      : `Make ${l ? `"${l.name}"` : "all watchlists"} your default: it opens when you sign in, and Claude uses it when a prompt names no watchlist`;
+  }
+  if ($("#claude-default-list")) renderClaudeDefault();
 }
 
 /** Saves (or clears, with null) the signed-in member's default list. */
@@ -593,16 +595,18 @@ async function setDefaultList(id) {
   watch.defaultId = id;
   renderListPickers();
 }
-$("#wl-default").addEventListener("click", guard(async () => {
+const toggleDefault = guard(async () => {
   if (watch.defaultId === watch.listId) {
     await setDefaultList(null);
     toast("No default watchlist: the list you used last opens next time.");
   } else {
     await setDefaultList(watch.listId);
     const l = currentList();
-    toast(`${l ? `"${l.name}"` : "All watchlists"} will open whenever you sign in.`);
+    toast(`${l ? `"${l.name}"` : "All watchlists"} is your default: it opens when you sign in, and Claude uses it.`);
   }
-}, "save your default watchlist"));
+}, "save your default watchlist");
+$("#wl-default").addEventListener("click", toggleDefault);
+$("#f-default").addEventListener("click", toggleDefault);
 
 /** Keyword list behind the dashboard filter (topics and companies). */
 async function reloadKeywordList() {
@@ -1164,6 +1168,7 @@ async function loadSettings() {
   ]);
   renderSites().catch((err) => showError(err, "load the list of sites"));
   state.settings = settings;
+  renderClaudeDefault();
   const f = $("#settings-form");
   for (const k of ["retention_days", "webhook_url", "allowed_email_domain"]) f.elements[k].value = settings[k];
   $("#settings-fields").disabled = !isAdmin();
@@ -1197,6 +1202,46 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
 }, "save settings"));
 
 // ------------------------------------------------------------------ connect Claude (MCP tokens)
+// Default watchlist for Claude prompts that don't name one: yours (members.default_watchlist, the ★ on the
+// Watchlist tab), else the team's (app_settings.default_watchlist_id, admins), else all companies.
+function renderClaudeDefault() {
+  const team = state.settings?.default_watchlist_id ? String(state.settings.default_watchlist_id) : null;
+  const name = (id) => (id === "all" ? "All companies" : watch.lists.find((l) => String(l.id) === id)?.name ?? null);
+  const sel = $("#claude-default-list"), keep = sel.value;
+  const tags = (id) => [watch.defaultId === id ? "yours" : "", team === id ? "team" : ""].filter(Boolean).join(", ");
+  sel.innerHTML = watch.lists.map((l) => {
+    const t = tags(String(l.id));
+    return `<option value="${l.id}">${esc(l.name)}${t ? ` (default: ${t})` : ""}</option>`;
+  }).join("") + `<option value="all">All companies${tags("all") ? ` (default: ${tags("all")})` : ""}</option>`;
+  sel.value = keep && [...sel.options].some((o) => o.value === keep) ? keep : watch.defaultId ?? team ?? "all";
+  const mine = name(watch.defaultId), teamName = name(team);
+  $("#claude-default-help").textContent = mine
+    ? `Claude uses your default, "${mine}", when you don't name a watchlist.${teamName ? ` The team default is "${teamName}".` : ""}`
+    : teamName
+      ? `You have no default, so Claude uses the team default, "${teamName}", when you don't name a watchlist.`
+      : "No default is set, so Claude looks at all companies when you don't name a watchlist.";
+  $("#claude-default-mine").textContent = watch.defaultId && watch.defaultId === sel.value ? "Clear my default" : "Use as my default";
+  $("#claude-default-team").textContent = team && team === sel.value ? "Clear team default" : "Use as team default";
+}
+$("#claude-default-list").addEventListener("change", renderClaudeDefault);
+$("#claude-default-mine").addEventListener("click", guard(async () => {
+  const v = $("#claude-default-list").value;
+  const clear = watch.defaultId === v;
+  await setDefaultList(clear ? null : v);
+  renderClaudeDefault();
+  toast(clear ? "Your default watchlist is cleared." : `Your default watchlist is now "${$("#claude-default-list").selectedOptions[0].text.replace(/ \(default.*\)$/, "")}".`);
+}, "save your default watchlist"));
+$("#claude-default-team").addEventListener("click", guard(async () => {
+  const v = $("#claude-default-list").value;
+  const current = state.settings?.default_watchlist_id ? String(state.settings.default_watchlist_id) : null;
+  const next = v === "all" || current === v ? null : Number(v);
+  must(await sb.from("app_settings").update({ default_watchlist_id: next, updated_at: new Date().toISOString() }).eq("id", 1));
+  state.settings.default_watchlist_id = next;
+  renderClaudeDefault();
+  toast(next ? `Team default watchlist: "${watch.lists.find((l) => l.id === next)?.name}". Claude uses it for anyone without their own default.`
+    : "Team default cleared: without their own default, people get all companies.");
+}, "save the team default watchlist"));
+
 const mcpUrl = () => `${cfg.supabaseUrl.replace(/\/$/, "")}/functions/v1/mcp`;
 
 async function loadTokens() {

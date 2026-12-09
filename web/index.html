@@ -77,6 +77,7 @@
     <div id="run-alert" class="run-alert" hidden></div>
     <div class="filters">
       <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
+      <button type="button" class="btn wl-default" id="f-default" aria-pressed="false">☆ Make default</button>
       <select id="f-keyword"><option value="">All keywords</option></select>
       <select id="f-source"><option value="">All sources</option></select>
       <select id="f-sentiment">
@@ -333,6 +334,15 @@
     <div class="card" id="claude-card">
       <h3>Connect Claude</h3>
       <p class="muted">Ask Claude about your watchlists, for example <i>"What acquisition news was there this week on the US and Canada watchlist?"</i>. Claude reads Forecaster data through a connector. It can also run a watchlist and email you its stories, if your email is in the allowed email domain (Settings above). Create a personal token, then add the connector in Claude with it.</p>
+      <div class="claude-default">
+        <label for="claude-default-list"><b>Watchlist Claude uses by default</b></label>
+        <div class="row-form">
+          <select id="claude-default-list" aria-describedby="claude-default-help"></select>
+          <button type="button" class="btn" id="claude-default-mine">Use as my default</button>
+          <button type="button" class="btn admin-only" id="claude-default-team" hidden>Use as team default</button>
+        </div>
+        <p id="claude-default-help" class="muted small"></p>
+      </div>
       <form id="token-form" class="row-form">
         <input name="name" placeholder="Token name, e.g. Claude Code on my laptop" required maxlength="80">
         <select name="kind" class="admin-only" hidden title="A GitHub Action token lets the @claude GitHub Action run watchlists for whoever comments, if their email is in the allowed domain">

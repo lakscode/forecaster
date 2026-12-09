@@ -87,6 +87,20 @@ function dataSource(db: SupabaseClient, caller: Caller): DataSource {
         .order("id", { ascending: false }).limit(limit)) as Array<Record<string, any>>;
       return rows.map(({ watchlists, ...r }) => ({ ...r, watchlist: watchlists?.name ?? null }));
     },
+    async defaultWatchlist() {
+      // The asker's own default (Watchlist tab ★), then the team default (Settings > Connect Claude).
+      // GitHub requesters have one only if their email belongs to a member.
+      if (caller.requester) {
+        const { data: m, error } = await db.from("members").select("default_watchlist").eq("email", caller.requester.toLowerCase()).maybeSingle();
+        if (error && error.code !== "42703") throw new Error(error.message); // 42703: migration 0015 not applied yet
+        const own = m?.default_watchlist as string | null | undefined;
+        if (own === "all") return { id: "all" as const, source: "yours" as const };
+        if (own && /^\d+$/.test(own)) return { id: Number(own), source: "yours" as const };
+      }
+      const { data: s, error } = await db.from("app_settings").select("default_watchlist_id").eq("id", 1).maybeSingle();
+      if (error && error.code !== "42703") throw new Error(error.message);
+      return s?.default_watchlist_id ? { id: Number(s.default_watchlist_id), source: "team" as const } : { id: null, source: "none" as const };
+    },
     async requestRun(watchlistId, days) {
       if (!caller.requester) {
         throw new ToolError("This GitHub token didn't say who is asking, so no run was started. The workflow must send " +

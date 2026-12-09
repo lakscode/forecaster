@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { checkRequesterEmail } from "../supabase/functions/_shared/auth.ts";
 import { type DataSource, handleMcp, type MentionFilter, ToolError, TOOLS } from "../supabase/functions/_shared/mcp.ts";
 
-function fakeData() {
+function fakeData(def: Awaited<ReturnType<DataSource["defaultWatchlist"]>> = { id: null, source: "none" }) {
   const asked: Array<{ f: MentionFilter; limit: number }> = [];
   const runs: Array<{ watchlistId: number; days: number }> = [];
   const ds: DataSource = {
@@ -25,6 +25,7 @@ function fakeData() {
         keywords: ["acquisition"], snippet: "", starred: false }];
     },
     runs: async () => [],
+    defaultWatchlist: async () => def,
     requestRun: async (watchlistId, days) => {
       runs.push({ watchlistId, days });
       if (watchlistId === 1) throw new ToolError("Only people with an @restack.com email can request runs.");
@@ -115,4 +116,42 @@ test("list_companies filters by watchlist; batches return one reply per request"
     { jsonrpc: "2.0", id: 2, method: "tools/list" },
   ], ds)) as any[];
   assert.deepEqual(batch.map((b) => b.id), [1, 2]);
+});
+
+test("tools fall back to the default watchlist when none is named, and say so", async () => {
+  const { ds, asked, runs } = fakeData({ id: 3, source: "yours" });
+  const lw = await call(ds, "list_watchlists");
+  assert.equal(lw.result.structuredContent.default_watchlist, "Real Estate - US and Canada (your default)");
+  assert.deepEqual(lw.result.structuredContent.watchlists.map((l: any) => l.is_default), [false, true]);
+
+  const stories = await call(ds, "search_stories", { keyword: "acquisition" });
+  assert.equal(asked[0].f.watchlist_id, 3);
+  assert.match(stories.result.structuredContent.used_default, /Your default/);
+
+  const all = await call(ds, "search_stories", { watchlist: "all" });
+  assert.equal(asked[1].f.watchlist_id, undefined);
+  assert.equal(all.result.structuredContent.used_default, undefined);
+
+  // A named company searches that company everywhere, not only on the default list.
+  await call(ds, "search_stories", { company: "Zillow" });
+  assert.equal(asked[2].f.watchlist_id, undefined);
+
+  const companies = await call(ds, "list_companies");
+  assert.deepEqual(companies.result.structuredContent.companies.map((c: any) => c.company), ["Welltower", "Equinix"]);
+
+  await call(ds, "run_watchlist_and_email", {});
+  assert.deepEqual(runs, [{ watchlistId: 3, days: 1 }]);
+});
+
+test("with no default, unnamed lists mean all companies and a run needs a name", async () => {
+  const { ds, runs } = fakeData();
+  const companies = await call(ds, "list_companies");
+  assert.equal(companies.result.structuredContent.count, 3);
+  const team = fakeData({ id: 1, source: "team" });
+  const overview = await call(team.ds, "watchlist_overview");
+  assert.equal(overview.result.structuredContent.watchlist, "Real estate companies");
+  assert.match(overview.result.structuredContent.used_default, /team's default/);
+  const r = await call(ds, "run_watchlist_and_email", {});
+  assert.equal(r.result.isError, true);
+  assert.equal(runs.length, 0);
 });
