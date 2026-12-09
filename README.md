@@ -103,6 +103,8 @@ Edge Functions have a time limit, so the function stops starting new searches af
 
 The **Watchlist** tab tracks companies. A company is a keyword of kind `company`, with a category, ticker and region. It is searched on every channel like any other keyword. Migration `20261209000005_watchlist.sql` seeds 77 major real estate and related companies in Canada and the US: portals and proptech, brokerages, commercial real estate services, REITs, investors and operators, homebuilders and developers, and mortgage and title. Add, pause or remove companies on the tab. Names that are also everyday words (Compass, Century 21) come with exclusions.
 
+**Default watchlist.** Choose a list on the Watchlist tab and click **☆ Make default**. That list (or *All companies*) then opens on the Dashboard and the Watchlist tab each time you sign in, on any device. Each person has their own default. Click **★ Default** to clear it, and the list you used last on that browser opens instead. Migration `20261209000015_default_watchlist.sql` adds this.
+
 For a period of 7, 30 or 90 days, each company shows:
 
 - mentions, and the change against the previous period of the same length;
@@ -181,7 +183,7 @@ Migration `20261209000011_watchlist_schedule_email.sql` adds the schedule and re
 
 ### Claude connector for Forecaster data
 
-The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, companies, keywords and recent runs. It can't change anything.
+The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, companies, keywords and recent runs. The only thing it can change is starting a run (below).
 
 1. In the dashboard, go to Settings > Connect Claude, enter a name (for example *My laptop*) and click **Create token**. Copy the token straight away. It is shown only once and is stored only as a hash.
 2. Add the connector:
@@ -192,9 +194,19 @@ The `mcp` Edge Function lets Claude read Forecaster data: watchlists, stories, c
    - **Claude Desktop:** paste the JSON shown under the token into `claude_desktop_config.json`. It uses `npx mcp-remote`, so Node must be installed.
 3. Ask Claude things like *"What acquisition news came up for the Real estate watchlist this week?"*
 
+**Run a watchlist and email me.** Claude can also start a run of one watchlist and email you a digest of its stories (for example *"Run the US and Canada watchlist and email me the last 3 days"*). This works only if the **allowed email domain** is set in Settings and your email is in that domain. The digest always goes to the person asking, never to another address. The list's usual recipients also get their normal email when the run finishes. The run appears in Settings > Recent runs as *claude*, with who asked.
+
+**From GitHub (@claude).** An admin can let the `@claude` GitHub Action do the same for whoever comments:
+
+1. In Settings > Connect Claude, choose **GitHub Action token** and create it.
+2. In the repository's Settings > Secrets and variables > Actions, add the secret `FORECASTER_TOKEN` (the token) and the variable `FORECASTER_MCP_URL` (the connector address shown with the token).
+3. Optionally add a variable `FORECASTER_EMAILS` that maps GitHub logins to work emails, for example `{"lakscode": "name@restack.com"}`. Otherwise the commenter's public GitHub email is used.
+
+The workflow finds the commenter's email and sends it to Forecaster in a header that Claude can't change. Forecaster then checks it against the allowed domain. If no email is found, or it's outside the domain, the run is refused and Claude says why. A GitHub Action token stops working if the admin who created it stops being an admin.
+
 A token works only while its owner is still a team member. Revoke a token from the same card. Each person can have up to 20 active tokens. Custom connectors on claude.ai (web) need OAuth sign-in, which this connector doesn't support yet. Use Claude Code or Claude Desktop instead.
 
-Migration `20261209000014_api_tokens.sql` adds the token table and functions.
+Migrations `20261209000014_api_tokens.sql` and `20261209000016_claude_run_requests.sql` add the tokens, GitHub Action tokens and Claude-requested runs.
 
 ## Development
 

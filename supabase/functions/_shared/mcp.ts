@@ -1,5 +1,7 @@
 // MCP (Model Context Protocol) server for Claude: JSON-RPC over HTTP POST ("streamable HTTP", stateless,
-// JSON responses). Read-only tools over Forecaster data. Storage is behind DataSource so this is testable.
+// JSON responses). Read-only tools over Forecaster data, plus one that runs a watchlist and emails the
+// requester (who must be in the allowed email domain; checked by the server, not here). Storage is behind
+// DataSource so this is testable.
 
 export const SERVER_INFO = { name: "restack-forecaster", title: "REstack Forecaster", version: "1.0.0" };
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -23,9 +25,12 @@ export interface DataSource {
   watchlistStats(watchlistId: number | null, days: number): Promise<Array<Record<string, unknown>>>;
   mentions(f: MentionFilter, limit: number): Promise<Story[]>;
   runs(limit: number): Promise<Array<Record<string, unknown>>>;
+  /** Start a run of one list and email its stories from the last `days` to the requester. Throws ToolError when refused. */
+  requestRun(watchlistId: number, days: number): Promise<{ run_id: number; email_to: string }>;
 }
 
-class ToolError extends Error {}
+/** A failure to show to Claude as the tool's result (isError), not as a protocol error. */
+export class ToolError extends Error {}
 
 type Args = Record<string, unknown>;
 const str = (a: Args, k: string) => (typeof a[k] === "string" && (a[k] as string).trim() ? (a[k] as string).trim() : undefined);
@@ -64,7 +69,13 @@ async function findCompany(ds: DataSource, ref: string | undefined): Promise<Com
 const listArg = { type: "string", description: "Watchlist name (or id). Omit for all companies." };
 const daysArg = (def: number) => ({ type: "integer", minimum: 1, maximum: 365, default: def, description: "How many days back" });
 
-export const TOOLS = [
+interface Tool {
+  name: string; title: string; description: string;
+  inputSchema: Record<string, unknown> & { type: "object" };
+  annotations: Record<string, boolean>;
+}
+
+const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
   {
     name: "list_watchlists",
     title: "List watchlists",
@@ -126,7 +137,25 @@ export const TOOLS = [
       additionalProperties: false,
     },
   },
-].map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } }));
+];
+
+export const TOOLS: Tool[] = [...READ_TOOLS.map((t) => ({ ...t, annotations: { readOnlyHint: true, openWorldHint: false } })), {
+  name: "run_watchlist_and_email",
+  title: "Run a watchlist and email me",
+  description: "Collect the latest stories for one watchlist now, then email the requester a digest of that list's " +
+    "stories (summary, headlines, links). Only people whose email is in the team's allowed domain can use it; the " +
+    "email always goes to the requester, never to another address. The run takes a few minutes; the email follows.",
+  inputSchema: {
+    type: "object",
+    properties: {
+      watchlist: { type: "string", description: "Watchlist name (or id)" },
+      days: { type: "integer", minimum: 1, maximum: 30, default: 1, description: "Stories from how many days back to put in the email" },
+    },
+    required: ["watchlist"],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+}];
 
 export async function callTool(ds: DataSource, name: string, args: Args = {}): Promise<unknown> {
   switch (name) {
@@ -173,6 +202,17 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       return { keywords: await ds.keywords() };
     case "recent_runs":
       return { runs: await ds.runs(int(args, "limit", 5, 1, 20)) };
+    case "run_watchlist_and_email": {
+      const list = await findList(ds, str(args, "watchlist"));
+      if (!list) throw new ToolError("Name the watchlist to run. Use list_watchlists to see them.");
+      const days = int(args, "days", 1, 1, 30);
+      const r = await ds.requestRun(list.id, days);
+      return {
+        started: true, run_id: r.run_id, watchlist: list.name, email_to: r.email_to, days,
+        message: `Collecting "${list.name}" now. When the run finishes (usually a few minutes), a digest of its stories ` +
+          `from the last ${days === 1 ? "24 hours" : `${days} days`} goes to ${r.email_to}. Use recent_runs to follow it.`,
+      };
+    }
     default:
       throw new ToolError(`Unknown tool "${name}"`);
   }
@@ -194,7 +234,8 @@ async function handleOne(msg: Rpc, ds: DataSource): Promise<unknown | null> {
         serverInfo: SERVER_INFO,
         instructions: "REstack Forecaster tracks stories that name watchlist companies together with deal keywords " +
           "(acquisition, merger, funding…). Start with list_watchlists, then watchlist_overview or search_stories. " +
-          "Always give story links (url) when citing stories.",
+          "Always give story links (url) when citing stories. run_watchlist_and_email starts a fresh collection and " +
+          "emails the requester; use it only when the person asks for a run or an email.",
       });
     }
     case "ping":

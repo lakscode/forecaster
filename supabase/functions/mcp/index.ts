@@ -1,9 +1,12 @@
 // Edge Function "mcp": REstack Forecaster as a Claude connector (MCP over streamable HTTP, JSON responses).
 //   POST /functions/v1/mcp   Authorization: Bearer fc_…  (a token from Settings > Connect Claude)
-// Read-only. Deployed with --no-verify-jwt: the gateway can't check Forecaster tokens; we do it here.
+// Read-only tools, plus run_watchlist_and_email, which the "collect" function carries out after checking the
+// requester's email domain. The requester is the token's owner (personal token) or, for an admin's GitHub
+// Action token, the address in X-Forecaster-Requester, set by the workflow from the commenter's GitHub email.
+// Deployed with --no-verify-jwt: the gateway can't check Forecaster tokens; we do it here.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { BY_KEY } from "../_shared/collectors.ts";
-import { type DataSource, handleMcp, type Story } from "../_shared/mcp.ts";
+import { type DataSource, handleMcp, type Story, ToolError } from "../_shared/mcp.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 
@@ -23,7 +26,7 @@ function secretKey(): string {
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version, mcp-session-id",
+  "Access-Control-Allow-Headers": "authorization, content-type, mcp-protocol-version, mcp-session-id, x-forecaster-requester",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
 const json = (body: unknown, status = 200, extra: Record<string, string> = {}) =>
@@ -34,7 +37,10 @@ function must<T>(r: { data: T; error: { message: string } | null }): T {
   return r.data;
 }
 
-function dataSource(db: SupabaseClient): DataSource {
+/** Who a run request is for, and how it came in. requester is null when a GitHub token didn't name anyone. */
+interface Caller { requester: string | null; via: "connector" | "github" }
+
+function dataSource(db: SupabaseClient, caller: Caller): DataSource {
   return {
     async watchlists() {
       const rows = must(await db.from("watchlists")
@@ -81,6 +87,21 @@ function dataSource(db: SupabaseClient): DataSource {
         .order("id", { ascending: false }).limit(limit)) as Array<Record<string, any>>;
       return rows.map(({ watchlists, ...r }) => ({ ...r, watchlist: watchlists?.name ?? null }));
     },
+    async requestRun(watchlistId, days) {
+      if (!caller.requester) {
+        throw new ToolError("This GitHub token didn't say who is asking, so no run was started. The workflow must send " +
+          "the commenter's email in the X-Forecaster-Requester header (see the README).");
+      }
+      const res = await fetch(`${SUPABASE_URL}/functions/v1/collect`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "x-forecaster-internal": secretKey() },
+        body: JSON.stringify({ action: "claude_run", watchlist_id: watchlistId, days, requester: caller.requester, via: caller.via }),
+      });
+      const out = await res.json().catch(() => ({})) as Record<string, any>;
+      if (res.status === 202) return { run_id: out.run_id, email_to: out.email_to };
+      if (res.status >= 500) throw new Error(`The collector failed (${res.status}): ${out.error ?? "no details"}`);
+      throw new ToolError(out.error ?? `The run wasn't started (HTTP ${res.status}).`);
+    },
   };
 }
 
@@ -98,13 +119,16 @@ Deno.serve(async (req) => {
       return json({ error: "A valid REstack Forecaster token is required. Create one in Settings > Connect Claude." }, 401,
         { "WWW-Authenticate": 'Bearer realm="REstack Forecaster"' });
     }
+    const caller: Caller = user.kind === "github"
+      ? { requester: (req.headers.get("x-forecaster-requester") ?? "").trim() || null, via: "github" }
+      : { requester: user.email, via: "connector" };
     let body: unknown;
     try {
       body = await req.json();
     } catch {
       return json({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }, 400);
     }
-    const reply = await handleMcp(body, dataSource(db));
+    const reply = await handleMcp(body, dataSource(db, caller));
     return reply === null ? new Response(null, { status: 202, headers: CORS }) : json(reply);
   } catch (err) {
     console.error(JSON.stringify({ level: "error", source: "mcp", message: (err as Error)?.message, stack: (err as Error)?.stack }));

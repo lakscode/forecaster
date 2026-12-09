@@ -1,6 +1,12 @@
 # Mention @claude in an issue, a pull request, or a review comment and Claude works on the request in this
 # repository: it answers, or makes the change on a branch and opens a pull request. Needs the repository
 # secret ANTHROPIC_API_KEY (Settings > Secrets and variables > Actions) and the Claude GitHub App.
+#
+# Optional, REstack Forecaster connector: with the secret FORECASTER_TOKEN (a "GitHub Action token" from
+# Settings > Connect Claude) and the variable FORECASTER_MCP_URL, Claude can read Forecaster data and, when
+# asked ("@claude run the US and Canada watchlist and email me"), run a watchlist and email the digest to the
+# person who asked. Their email comes from the FORECASTER_EMAILS variable ({"github-login": "name@restack.com"})
+# or else their public GitHub email; Forecaster refuses addresses outside its allowed email domain.
 name: Claude
 on:
   issue_comment:
@@ -32,8 +38,39 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      # Who asked, and the Forecaster connector configured with their email. The requester header is set here,
+      # by the workflow, so nothing Claude reads or writes can change who the email goes to.
+      - name: Connect REstack Forecaster
+        id: forecaster
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORECASTER_TOKEN: ${{ secrets.FORECASTER_TOKEN }}
+          FORECASTER_MCP_URL: ${{ vars.FORECASTER_MCP_URL }}
+          FORECASTER_EMAILS: ${{ vars.FORECASTER_EMAILS }}
+          LOGIN: ${{ github.actor }}
+        run: |
+          if [ -z "$FORECASTER_TOKEN" ] || [ -z "$FORECASTER_MCP_URL" ]; then
+            echo "Forecaster connector not configured (FORECASTER_TOKEN / FORECASTER_MCP_URL); skipping."
+            echo "args=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          email=""
+          if [ -n "$FORECASTER_EMAILS" ]; then
+            email=$(jq -r --arg l "$LOGIN" '.[$l] // empty' <<<"$FORECASTER_EMAILS" 2>/dev/null || true)
+          fi
+          if [ -z "$email" ]; then
+            email=$(gh api "users/$LOGIN" --jq '.email // empty' 2>/dev/null || true)
+          fi
+          if [ -z "$email" ]; then
+            echo "::notice::No email found for $LOGIN: Forecaster runs and emails will be refused. Add them to FORECASTER_EMAILS or make their GitHub email public."
+          fi
+          cfg="$RUNNER_TEMP/forecaster-mcp.json"
+          jq -n --arg url "$FORECASTER_MCP_URL" --arg auth "Bearer $FORECASTER_TOKEN" --arg who "$email"             '{mcpServers: {forecaster: {type: "http", url: $url, headers: {Authorization: $auth, "X-Forecaster-Requester": $who}}}}' > "$cfg"
+          chmod 600 "$cfg"
+          echo "args=--mcp-config $cfg" >> "$GITHUB_OUTPUT"
       - uses: anthropics/claude-code-action@v1
         with:
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
           claude_args: |
-            --allowedTools "Bash(npm test),Bash(node --check web/app.js),Bash(git status),Bash(git diff:*),Bash(git log:*)"
+            --allowedTools "Bash(npm test),Bash(node --check web/app.js),Bash(git status),Bash(git diff:*),Bash(git log:*),mcp__forecaster"
+            ${{ steps.forecaster.outputs.args }}

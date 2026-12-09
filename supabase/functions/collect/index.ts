@@ -4,10 +4,12 @@
 //   POST {action: "email_status"}      is Microsoft 365 email set up? (signed-in member)
 //   POST {action: "test_email", watchlist_id}  send a [Test] digest of the list's last 7 days to its recipients
 //   POST {action: "send_email", watchlist_id, period: "since_last"|"1"|"7"|"30"}  email the list's stories now
+//   POST {action: "claude_run", watchlist_id, requester, days, via}  run a list for a Claude request and email
+//        the requester the list's stories; only from the "mcp" function (x-forecaster-internal = the secret key)
 // Deployed with --no-verify-jwt because pg_cron authenticates with a shared secret instead of a JWT;
 // user requests are verified below.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
-import { readBearer, safeEqual } from "../_shared/auth.ts";
+import { checkRequesterEmail, readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
 import { buildDigest, emailConfig, sendMail } from "../_shared/email.ts";
@@ -229,6 +231,14 @@ async function handle(req: Request): Promise<Response> {
   const isCron = await checkCronSecret(db, presented);
   const action = body.action ?? "run";
 
+  // Calls from the "mcp" function (Claude), authenticated with the project's secret key.
+  const internal = req.headers.get("x-forecaster-internal") ?? "";
+  if (internal) {
+    if (!safeEqual(internal, secretKey())) return json({ error: "Invalid internal key" }, 401);
+    if (action !== "claude_run") return json({ error: `Unknown internal action "${action}"` }, 400);
+    return await claudeRun(db, log, body);
+  }
+
   // A request that sends x-cron-secret but doesn't match: the Vault secret was changed or replaced.
   if (presented && !isCron) {
     log.error("auth", "Scheduled call rejected: x-cron-secret does not match the soclistening_cron_secret Vault secret.");
@@ -277,10 +287,7 @@ async function handle(req: Request): Promise<Response> {
     }
   }
 
-  // Runs abandoned by a function instance that hit its time limit.
-  const { data: stale } = await db.from("runs").update({ status: "interrupted", finished_at: new Date().toISOString() })
-    .eq("status", "running").lt("started_at", new Date(Date.now() - 15 * 60_000).toISOString()).select("id");
-  for (const r of stale ?? []) log.warn("run", "Run marked interrupted: it never finished (time limit reached?)", { interrupted_run: r.id });
+  await markStaleRuns(db, log);
 
   const keywordId = Number.isInteger(body.keyword_id) ? body.keyword_id : null;
   const watchlistId = isCron ? job!.watchlistId : Number.isInteger(body.watchlist_id) ? body.watchlist_id : null;
@@ -315,6 +322,93 @@ async function handle(req: Request): Promise<Response> {
   return json({ started: true, run_id: run.id }, 202);
 }
 
+/** Runs abandoned by a function instance that hit its time limit. */
+async function markStaleRuns(db: SupabaseClient, log: Logger) {
+  const { data: stale } = await db.from("runs").update({ status: "interrupted", finished_at: new Date().toISOString() })
+    .eq("status", "running").lt("started_at", new Date(Date.now() - 15 * 60_000).toISOString()).select("id");
+  for (const r of stale ?? []) log.warn("run", "Run marked interrupted: it never finished (time limit reached?)", { interrupted_run: r.id });
+}
+
+/** Stories for a list's companies collected since a time, newest first (max 200). */
+async function listStories(db: SupabaseClient, watchlistId: number, since: Date): Promise<MentionRow[]> {
+  const { data: members } = await db.from("watchlist_companies").select("keyword_id").eq("watchlist_id", watchlistId);
+  const ids = (members ?? []).map((m) => m.keyword_id);
+  if (!ids.length) return [];
+  const { data, error } = await db.from("mentions")
+    .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched")
+    .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(200);
+  if (error) throw new Error(error.message);
+  return (data ?? []) as MentionRow[];
+}
+
+async function companyNames(db: SupabaseClient, rows: MentionRow[]): Promise<Map<number, string>> {
+  const { data: kws } = await db.from("keywords").select("id, term").in("id", [...new Set(rows.map((r) => r.keyword_id)), 0]);
+  return new Map((kws ?? []).map((k) => [k.id, k.term]));
+}
+
+/**
+ * A run asked for through Claude: the connector (requester = the token's owner) or the @claude GitHub
+ * Action (requester = the commenter, resolved by the workflow). The requester's email must be in the allowed
+ * domain from Settings. Runs the list, then emails the requester the list's stories from the last `days`.
+ */
+async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, unknown>): Promise<Response> {
+  const via = body.via === "github" ? "the @claude GitHub Action" : "the Claude connector";
+  const { data: settings } = await db.from("app_settings").select("allowed_email_domain").eq("id", 1).maybeSingle();
+  const who = checkRequesterEmail(String(body.requester ?? ""), settings?.allowed_email_domain);
+  if (!who.ok) {
+    log.warn("auth", `Run request through ${via} refused: ${who.reason}`, { requester: body.requester, via });
+    await log.flush();
+    return json({ error: who.reason }, 403);
+  }
+  const watchlistId = body.watchlist_id;
+  if (!Number.isInteger(watchlistId)) return json({ error: "Name the watchlist to run." }, 400);
+  const days = Math.min(30, Math.max(1, Math.round(Number(body.days ?? 1)) || 1));
+  const { data: wl } = await db.from("watchlists").select("name").eq("id", watchlistId).maybeSingle();
+  if (!wl) return json({ error: "That watchlist no longer exists." }, 404);
+  if (!(await supabaseStore(db).keywords(null, watchlistId as number)).length) {
+    return json({ error: `"${wl.name}" has no active companies to collect.` }, 400);
+  }
+  const env = Deno.env.toObject();
+  const ctx: Ctx = { fetch, env: await mailEnv(db, env), userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
+  if (!emailConfig(ctx.env).configured) return json({ error: NOT_SET_UP }, 400);
+
+  await markStaleRuns(db, log);
+  const { data: run, error } = await db.from("runs")
+    .insert({ trigger: "claude", watchlist_id: watchlistId, requested_by: who.email }).select("id").single();
+  if (error) {
+    await log.flush();
+    if (error.code === "23505") return json({ error: "A collection run is already in progress. Try again in a few minutes." }, 409);
+    throw new Error(`Could not start a run: ${error.message}`);
+  }
+  const runLog = log.withRun(run.id);
+  runLog.info("run", `Run requested by ${who.email} through ${via} for watchlist "${wl.name}"`, { watchlist_id: watchlistId, via });
+  EdgeRuntime.waitUntil((async () => {
+    let rows: MentionRow[] = [];
+    try {
+      rows = (await runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId: null, watchlistId: watchlistId as number, budgetMs: BUDGET_MS, log })).rows;
+    } catch (err) {
+      runLog.error("run", "Run requested through Claude failed; emailing the stories collected so far", errorDetails(err));
+    }
+    await emailWatchlist(db, ctx, runLog, run.id, watchlistId as number, rows); // the list's usual recipients, as for any run
+    let status: string;
+    try {
+      const stories = await listStories(db, watchlistId as number, new Date(Date.now() - days * 86_400_000));
+      const digest = buildDigest({ listName: wl.name, rows: stories, companies: await companyNames(db, stories), appUrl: ctx.env.APP_URL });
+      digest.subject = `${digest.subject} · last ${days === 1 ? "24 hours" : `${days} days`}`;
+      await sendMail(ctx, [who.email], digest);
+      status = `Sent to requester ${who.email}`;
+      runLog.info("email", `Digest for "${wl.name}" sent to ${who.email} (requested through ${via}): ${stories.length} stor${stories.length === 1 ? "y" : "ies"}`, { subject: digest.subject });
+    } catch (err) {
+      status = `Requester email failed: ${(err as Error)?.message ?? String(err)}`.slice(0, 300);
+      runLog.error("email", `Could not email the digest to ${who.email}`, errorDetails(err));
+    }
+    const { data: r } = await db.from("runs").select("email_status").eq("id", run.id).maybeSingle();
+    await db.from("runs").update({ email_status: [r?.email_status, status].filter(Boolean).join("; ").slice(0, 500) }).eq("id", run.id);
+    await runLog.flush();
+  })());
+  return json({ started: true, run_id: run.id, watchlist: wl.name, email_to: who.email, days }, 202);
+}
+
 const PERIODS: Record<string, { days: number | null; label: string }> = {
   since_last: { days: null, label: "since the last email" },
   "1": { days: 1, label: "in the last 24 hours" },
@@ -344,23 +438,11 @@ async function sendListEmail(
     ? new Date(wl.last_email_at)
     : new Date(Date.now() - (period.days ?? 7) * 86_400_000);
   const label = period.days === null && !wl.last_email_at ? "in the last 7 days (no email sent before)" : period.label;
-  const { data: members } = await db.from("watchlist_companies").select("keyword_id").eq("watchlist_id", watchlistId);
-  const ids = (members ?? []).map((m) => m.keyword_id);
-  let rows: MentionRow[] = [];
-  if (ids.length) {
-    const { data, error } = await db.from("mentions")
-      .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched")
-      .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(200);
-    if (error) throw new Error(error.message);
-    rows = (data ?? []) as MentionRow[];
-  }
+  const rows = await listStories(db, watchlistId as number, since);
   if (!rows.length && !test) {
     return json({ error: `No new stories for "${wl.name}" ${label}, so nothing was sent.`, empty: true }, 409);
   }
-  const { data: kws } = await db.from("keywords").select("id, term").in("id", [...new Set(rows.map((r) => r.keyword_id)), 0]);
-  const digest = buildDigest({
-    listName: wl.name, rows, companies: new Map((kws ?? []).map((k) => [k.id, k.term])), appUrl: ctx.env.APP_URL,
-  });
+  const digest = buildDigest({ listName: wl.name, rows, companies: await companyNames(db, rows), appUrl: ctx.env.APP_URL });
   if (test) digest.subject = `[Test] ${digest.subject}`;
   try {
     await sendMail(ctx, wl.email_to, digest);

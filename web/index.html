@@ -137,6 +137,7 @@
       <div class="wl-pick">
         <label for="wl-select" class="tile-label">Watchlist</label>
         <select id="wl-select"></select>
+        <button type="button" class="btn wl-default" id="wl-default" aria-pressed="false">☆ Make default</button>
         <label class="check" title="Active lists are collected by scheduled runs and by Run everything"><span class="switch"><input type="checkbox" id="wl-enabled"><span></span></span> <span id="wl-enabled-label">Active</span></label>
         <span id="wl-desc" class="muted small"></span>
       </div>
@@ -331,18 +332,32 @@
     </div>
     <div class="card" id="claude-card">
       <h3>Connect Claude</h3>
-      <p class="muted">Ask Claude about your watchlists, for example <i>"What acquisition news was there this week on the US and Canada watchlist?"</i>. Claude reads Forecaster data through a connector; it can't change anything. Create a personal token, then add the connector in Claude with it.</p>
+      <p class="muted">Ask Claude about your watchlists, for example <i>"What acquisition news was there this week on the US and Canada watchlist?"</i>. Claude reads Forecaster data through a connector. It can also run a watchlist and email you its stories, if your email is in the allowed email domain (Settings above). Create a personal token, then add the connector in Claude with it.</p>
       <form id="token-form" class="row-form">
         <input name="name" placeholder="Token name, e.g. Claude Code on my laptop" required maxlength="80">
+        <select name="kind" class="admin-only" hidden title="A GitHub Action token lets the @claude GitHub Action run watchlists for whoever comments, if their email is in the allowed domain">
+          <option value="personal">Personal token</option>
+          <option value="github">GitHub Action token</option>
+        </select>
         <button class="btn primary">Create token</button>
       </form>
       <div id="token-new" class="token-new" hidden>
         <b>Copy your token now. It won't be shown again.</b>
         <div class="copy-row"><code id="token-value"></code><button type="button" class="btn" data-copy="token-value">Copy</button></div>
-        <p class="small">Claude Code (terminal):</p>
-        <div class="copy-row"><code id="token-cmd-code"></code><button type="button" class="btn" data-copy="token-cmd-code">Copy</button></div>
-        <p class="small">Claude Desktop (Settings &gt; Developer &gt; Edit config), add to <code>mcpServers</code>:</p>
-        <div class="copy-row"><pre id="token-cmd-desktop"></pre><button type="button" class="btn" data-copy="token-cmd-desktop">Copy</button></div>
+        <div id="token-personal-help">
+          <p class="small">Claude Code (terminal):</p>
+          <div class="copy-row"><code id="token-cmd-code"></code><button type="button" class="btn" data-copy="token-cmd-code">Copy</button></div>
+          <p class="small">Claude Desktop (Settings &gt; Developer &gt; Edit config), add to <code>mcpServers</code>:</p>
+          <div class="copy-row"><pre id="token-cmd-desktop"></pre><button type="button" class="btn" data-copy="token-cmd-desktop">Copy</button></div>
+        </div>
+        <div id="token-github-help" hidden>
+          <p class="small">In the GitHub repository, go to Settings &gt; Secrets and variables &gt; Actions and add:</p>
+          <ul class="small">
+            <li>Secret <code>FORECASTER_TOKEN</code>: the token above.</li>
+            <li>Variable <code>FORECASTER_MCP_URL</code>: <code id="token-gh-url"></code></li>
+          </ul>
+          <p class="muted small">When someone comments <code>@claude</code>, the workflow looks up their email (their public GitHub email, or the <code>FORECASTER_EMAILS</code> variable) and passes it to Forecaster. Runs go ahead and the email is sent only if that address is in the allowed email domain.</p>
+        </div>
         <p class="muted small">Keep the token private: anyone with it can read Forecaster data as you. Revoke it below if it leaks. Connector address: <code id="mcp-url"></code></p>
       </div>
       <table class="tbl"><thead><tr><th>Token</th><th>Created</th><th>Last used</th><th></th></tr></thead>

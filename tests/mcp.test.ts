@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type DataSource, handleMcp, type MentionFilter, TOOLS } from "../supabase/functions/_shared/mcp.ts";
+import { checkRequesterEmail } from "../supabase/functions/_shared/auth.ts";
+import { type DataSource, handleMcp, type MentionFilter, ToolError, TOOLS } from "../supabase/functions/_shared/mcp.ts";
 
 function fakeData() {
   const asked: Array<{ f: MentionFilter; limit: number }> = [];
+  const runs: Array<{ watchlistId: number; days: number }> = [];
   const ds: DataSource = {
     watchlists: async () => [
       { id: 1, name: "Real estate companies", description: "", enabled: true, companies: 77, schedule: "off", recipients: 0, last_email_at: null },
@@ -23,8 +25,13 @@ function fakeData() {
         keywords: ["acquisition"], snippet: "", starred: false }];
     },
     runs: async () => [],
+    requestRun: async (watchlistId, days) => {
+      runs.push({ watchlistId, days });
+      if (watchlistId === 1) throw new ToolError("Only people with an @restack.com email can request runs.");
+      return { run_id: 42, email_to: "analyst@restack.com" };
+    },
   };
-  return { ds, asked };
+  return { ds, asked, runs };
 }
 const call = async (ds: DataSource, name: string, args: Record<string, unknown> = {}) =>
   (await handleMcp({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name, arguments: args } }, ds)) as any;
@@ -39,15 +46,41 @@ test("initialize negotiates the protocol version and advertises tools", async ()
   assert.equal(await handleMcp({ jsonrpc: "2.0", method: "notifications/initialized" }, ds), null); // no reply
 });
 
-test("tools/list lists read-only tools with input schemas", async () => {
+test("tools/list lists the tools with input schemas; only the run tool changes anything", async () => {
   const { ds } = fakeData();
   const r = (await handleMcp({ jsonrpc: "2.0", id: 3, method: "tools/list" }, ds)) as any;
   assert.deepEqual(r.result.tools.map((t: any) => t.name),
-    ["list_watchlists", "watchlist_overview", "search_stories", "list_companies", "list_keywords", "recent_runs"]);
+    ["list_watchlists", "watchlist_overview", "search_stories", "list_companies", "list_keywords", "recent_runs", "run_watchlist_and_email"]);
   for (const t of TOOLS) {
     assert.equal(t.inputSchema.type, "object");
-    assert.equal(t.annotations.readOnlyHint, true);
+    assert.equal(t.annotations.readOnlyHint, t.name !== "run_watchlist_and_email");
   }
+});
+
+test("run_watchlist_and_email resolves the list, clamps days and reports who gets the email", async () => {
+  const { ds, runs } = fakeData();
+  const r = await call(ds, "run_watchlist_and_email", { watchlist: "US and Canada", days: 90 });
+  assert.equal(r.result.isError, false);
+  assert.deepEqual(runs, [{ watchlistId: 3, days: 30 }]);
+  assert.equal(r.result.structuredContent.email_to, "analyst@restack.com");
+  assert.match(r.result.structuredContent.message, /last 30 days goes to analyst@restack\.com/);
+  const refused = await call(ds, "run_watchlist_and_email", { watchlist: "Real estate companies" });
+  assert.equal(refused.result.isError, true);
+  assert.match(refused.result.content[0].text, /@restack\.com/);
+  const unnamed = await call(ds, "run_watchlist_and_email", {});
+  assert.equal(unnamed.result.isError, true);
+});
+
+test("checkRequesterEmail allows only addresses exactly in the allowed domain", () => {
+  assert.deepEqual(checkRequesterEmail(" Pat@ReStack.com ", "restack.com"), { ok: true, email: "pat@restack.com" });
+  assert.equal(checkRequesterEmail("pat@restack.com", "@RESTACK.COM ").ok, true);
+  for (const bad of ["pat@evil.com", "pat@mail.restack.com", "pat@restack.com.evil.com", "pat@notrestack.com",
+    "restack.com", "a@b@restack.com", "", "pat @restack.com"]) {
+    assert.equal(checkRequesterEmail(bad, "restack.com").ok, false, bad);
+  }
+  const off = checkRequesterEmail("pat@restack.com", "");
+  assert.equal(off.ok, false);
+  assert.match((off as { reason: string }).reason, /allowed email domain/);
 });
 
 test("search_stories resolves watchlist and company names and passes filters", async () => {

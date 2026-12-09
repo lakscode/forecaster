@@ -287,6 +287,10 @@ async function onSession(session) {
     return;
   }
   state.role = me.role;
+  const { data: pref, error: prefErr } = await sb.from("members").select("default_watchlist").eq("user_id", session.user.id).maybeSingle();
+  if (prefErr) console.warn("[Forecaster] couldn't read the default watchlist:", prefErr.message);
+  watch.defaultId = pref?.default_watchlist ?? null;
+  if (watch.defaultId) watch.listId = watch.defaultId; // the default wins over the last list used on this browser
   $("#user-email").textContent = session.user.email;
   show("screen-app");
   if (!state.booted) await boot();
@@ -541,7 +545,8 @@ function fillFilterOptions() {
 // ------------------------------------------------------------------ watchlist
 // Companies are keywords of kind 'company'; watchlist_stats() returns per-company tracking figures.
 // Named lists live in watchlists / watchlist_companies; "all" shows every company.
-const watch = { days: 30, rows: [], lists: [], listId: localStorage.getItem("forecaster.watchlist") };
+// listId: the list in use. defaultId: the member's default ("all", a list id or null), opened after sign-in.
+const watch = { days: 30, rows: [], lists: [], listId: localStorage.getItem("forecaster.watchlist"), defaultId: null };
 const currentList = () => watch.lists.find((l) => String(l.id) === watch.listId) ?? null;
 const listName = (id) => watch.lists.find((l) => l.id === id)?.name ?? `list #${id}`;
 
@@ -554,10 +559,11 @@ async function loadWatchlists() {
 
 /** The chosen list is shared: Watchlist tab picker, dashboard filter and the Run now button all follow it. */
 function renderListPickers() {
-  const label = (l) => `${esc(l.name)} (${fmt.format(l.ids.size)})${l.enabled ? "" : " · paused"}`;
+  const star = (id) => (watch.defaultId === id ? " ★ default" : "");
+  const label = (l) => `${esc(l.name)} (${fmt.format(l.ids.size)})${l.enabled ? "" : " · paused"}${star(String(l.id))}`;
   $("#wl-select").innerHTML = watch.lists.map((l) => `<option value="${l.id}">${label(l)}</option>`).join("")
-    + `<option value="all">All companies</option>`;
-  $("#f-watchlist").innerHTML = `<option value="all">All watchlists</option>`
+    + `<option value="all">All companies${star("all")}</option>`;
+  $("#f-watchlist").innerHTML = `<option value="all">All watchlists${star("all")}</option>`
     + watch.lists.map((l) => `<option value="${l.id}">${label(l)}</option>`).join("");
   $("#wl-select").value = $("#f-watchlist").value = watch.listId;
   const l = currentList();
@@ -571,7 +577,32 @@ function renderListPickers() {
   $("#wl-run").textContent = l ? "Run this watchlist" : "Run everything";
   $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect the companies on every active watchlist";
   $("#w-add-target").textContent = l ? `to "${l.name}"` : "";
+  const isDefault = watch.defaultId === watch.listId;
+  const btn = $("#wl-default");
+  btn.textContent = isDefault ? "★ Default" : "☆ Make default";
+  btn.classList.toggle("on", isDefault);
+  btn.setAttribute("aria-pressed", String(isDefault));
+  btn.title = isDefault
+    ? "This list opens when you sign in. Click to stop using a default."
+    : `Open ${l ? `"${l.name}"` : "all watchlists"} on the Dashboard and Watchlist tabs whenever you sign in`;
 }
+
+/** Saves (or clears, with null) the signed-in member's default list. */
+async function setDefaultList(id) {
+  must(await sb.rpc("set_default_watchlist", { p_watchlist: id }));
+  watch.defaultId = id;
+  renderListPickers();
+}
+$("#wl-default").addEventListener("click", guard(async () => {
+  if (watch.defaultId === watch.listId) {
+    await setDefaultList(null);
+    toast("No default watchlist: the list you used last opens next time.");
+  } else {
+    await setDefaultList(watch.listId);
+    const l = currentList();
+    toast(`${l ? `"${l.name}"` : "All watchlists"} will open whenever you sign in.`);
+  }
+}, "save your default watchlist"));
 
 /** Keyword list behind the dashboard filter (topics and companies). */
 async function reloadKeywordList() {
@@ -996,6 +1027,7 @@ $("#wl-delete").addEventListener("click", guard(async () => {
   if (!l || !confirm(`Delete the watchlist "${l.name}"?\n\nIts companies stay tracked, with their mentions, and stay on any other lists.`)) return;
   must(await sb.from("watchlists").delete().eq("id", l.id));
   watch.listId = null;
+  if (watch.defaultId === String(l.id)) watch.defaultId = null; // the database clears it too
   localStorage.removeItem("forecaster.watchlist");
   await loadWatchlist();
   toast(`Watchlist "${l.name}" deleted`);
@@ -1168,11 +1200,13 @@ $("#settings-form").addEventListener("submit", guard(async (e) => {
 const mcpUrl = () => `${cfg.supabaseUrl.replace(/\/$/, "")}/functions/v1/mcp`;
 
 async function loadTokens() {
-  const rows = must(await sb.from("api_tokens").select("id, name, prefix, created_at, last_used_at, revoked_at")
-    .eq("user_id", state.user.id).order("created_at", { ascending: false }));
+  const query = (cols) => sb.from("api_tokens").select(cols).eq("user_id", state.user.id).order("created_at", { ascending: false });
+  let res = await query("id, name, prefix, kind, created_at, last_used_at, revoked_at");
+  if (res.error?.code === "42703") res = await query("id, name, prefix, created_at, last_used_at, revoked_at"); // before migration 0016
+  const rows = must(res);
   $("#token-list").innerHTML = rows.map((t) => `
     <tr data-id="${t.id}" class="${t.revoked_at ? "revoked" : ""}">
-      <td><b>${esc(t.name)}</b><div class="muted small"><code>${esc(t.prefix)}…</code></div></td>
+      <td><b>${esc(t.name)}</b>${t.kind === "github" ? ' <span class="pill">GitHub Action</span>' : ""}<div class="muted small"><code>${esc(t.prefix)}…</code></div></td>
       <td>${new Date(t.created_at).toLocaleDateString()}</td>
       <td>${t.revoked_at ? `Revoked ${new Date(t.revoked_at).toLocaleDateString()}` : t.last_used_at ? timeAgo(t.last_used_at) : '<span class="muted">Never</span>'}</td>
       <td>${t.revoked_at ? "" : '<button class="btn danger token-revoke">Revoke</button>'}</td>
@@ -1182,12 +1216,17 @@ async function loadTokens() {
 
 $("#token-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
-  const name = new FormData(e.target).get("name").trim();
+  const form = new FormData(e.target);
+  const name = form.get("name").trim();
+  const kind = isAdmin() ? form.get("kind") ?? "personal" : "personal";
   if (!name) throw new AppError("Give the token a name, e.g. the computer it's for.");
-  const t = must(await sb.rpc("create_api_token", { p_name: name }));
+  const t = must(await sb.rpc("create_api_token", kind === "github" ? { p_name: name, p_kind: kind } : { p_name: name }));
   e.target.reset();
   const url = mcpUrl();
   $("#token-value").textContent = t.token;
+  $("#token-personal-help").hidden = kind === "github";
+  $("#token-github-help").hidden = kind !== "github";
+  $("#token-gh-url").textContent = url;
   $("#token-cmd-code").textContent = `claude mcp add --transport http restack-forecaster ${url} --header "Authorization: Bearer ${t.token}"`;
   $("#token-cmd-desktop").textContent = JSON.stringify({
     "restack-forecaster": {
@@ -1561,7 +1600,7 @@ function renderRuns() {
   $("#run-list").innerHTML = state.runs.map((r) => {
     const details = Object.entries(r.summary || {}).map(([k, v]) =>
       `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.deferred ? ` <span class="muted" title="Didn't fit in this run's time budget; these go first next run">(${v.deferred} deferred)</span>` : ""}${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
-    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}${r.email_status ? `<div class="muted small" title="Email">✉ ${esc(r.email_status)}</div>` : ""}</td>
+    return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.requested_by ? `<div class="muted small">for ${esc(r.requested_by)}</div>` : ""}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}${r.email_status ? `<div class="muted small" title="Email">✉ ${esc(r.email_status)}</div>` : ""}</td>
       <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
       <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
       <td><button class="link" data-run-logs="${r.id}">Logs</button></td></tr>`;
