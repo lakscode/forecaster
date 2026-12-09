@@ -74,6 +74,23 @@ If no secret key exists yet, the function falls back to the legacy `service_role
 - Anyone else who signs up sees a "Waiting for access" screen and cannot read any data, because row-level security blocks every table for non-members.
 - Members manage keywords, channels and feeds, and triage mentions. Only admins can change settings and manage members.
 
+### Sign in with Microsoft
+
+The sign-in page has a **Sign in with Microsoft** button for REstack Microsoft 365 work accounts. It uses Supabase Auth's Azure provider. Membership follows the same rules as email sign-up: the first account becomes admin, then anyone with an email in the allowed domain joins automatically and everyone else waits for an admin.
+
+One-time setup (until it's done, the button says Microsoft sign-in isn't turned on):
+
+1. **Register an app in Entra** (entra.microsoft.com > App registrations > New registration):
+   - Name: *REstack Forecaster sign-in*.
+   - Supported account types: **Accounts in this organizational directory only (single tenant)**.
+   - Redirect URI (Web): `https://jukmvnfdnesnvikxbjgr.supabase.co/auth/v1/callback`.
+   - Then go to Certificates & secrets > New client secret and copy its **Value**.
+   - In Token configuration, add the optional claims **email** and **xms_edov** (ID token).
+2. **Turn on the provider in Supabase** (Dashboard > Authentication > Sign In / Providers > Azure). Enter the Application (client) ID and the client secret value. For **Azure Tenant URL**, enter `https://login.microsoftonline.com/<your-tenant-id>` so that only REstack accounts can sign in.
+3. **Allow the dashboard address** in Authentication > URL Configuration > Redirect URLs (for example `https://forecaster-khaki.vercel.app/**` and `http://127.0.0.1:3000/**`).
+
+Use the single-tenant app and your tenant URL. Auto-approval trusts the email address, and accounts from other Microsoft tenants must not be able to sign in with an @restack.com address.
+
 ## Channels
 
 | Channel | Credentials (Edge Function secrets) |

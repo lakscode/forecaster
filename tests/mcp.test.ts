@@ -111,7 +111,7 @@ test("tool mistakes come back as tool errors Claude can read, not protocol error
 test("list_companies filters by watchlist; batches return one reply per request", async () => {
   const { ds } = fakeData();
   const r = await call(ds, "list_companies", { watchlist: "Real Estate - US and Canada" });
-  assert.deepEqual(r.result.structuredContent.companies.map((c: any) => c.company), ["Welltower", "Equinix"]);
+  assert.deepEqual(r.result.structuredContent.companies.map((c: any) => c.company), ["Equinix", "Welltower"]);
   const batch = (await handleMcp([
     { jsonrpc: "2.0", id: 1, method: "ping" },
     { jsonrpc: "2.0", method: "notifications/initialized" },
@@ -139,7 +139,7 @@ test("tools fall back to the default watchlist when none is named, and say so", 
   assert.equal(asked[2].f.watchlist_id, undefined);
 
   const companies = await call(ds, "list_companies");
-  assert.deepEqual(companies.result.structuredContent.companies.map((c: any) => c.company), ["Welltower", "Equinix"]);
+  assert.deepEqual(companies.result.structuredContent.companies.map((c: any) => c.company), ["Equinix", "Welltower"]);
 
   await call(ds, "run_watchlist_and_email", {});
   assert.deepEqual(runs, [{ watchlistId: 3, days: 1 }]);

@@ -212,6 +212,9 @@ const state = {
   stats: null, settings: null, runs: [], booted: false,
 };
 const isAdmin = () => state.role === "admin";
+/** A–Z, ignoring case and accents, the same everywhere companies are listed. */
+const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
+
 const sourceLabel = (key) => state.sources.find((s) => s.key === key)?.label ?? key;
 
 function filters() {
@@ -260,6 +263,34 @@ $("#auth-magic").addEventListener("click", async () => {
   const { error } = await sb.auth.signInWithOtp({ email, options: { emailRedirectTo: location.origin + location.pathname, shouldCreateUser: false } });
   authMsg(error ? error.message : "Sign-in link sent. Check your inbox.", Boolean(error));
 });
+
+// Microsoft (Entra ID) work accounts, through Supabase Auth's Azure provider. Membership follows the same
+// rules as email sign-up: the first account becomes admin, then the allowed email domain joins automatically.
+$("#auth-microsoft").addEventListener("click", async () => {
+  authMsg("Opening Microsoft sign-in…");
+  const { error } = await sb.auth.signInWithOAuth({
+    provider: "azure",
+    options: { scopes: "email openid profile", redirectTo: location.origin + location.pathname },
+  });
+  if (!error) return; // the browser is on its way to Microsoft
+  authMsg(/provider is not enabled|Unsupported provider/i.test(error.message)
+    ? "Microsoft sign-in isn't turned on yet. An admin must enable the Azure provider in Supabase (see the README). Use email for now."
+    : `Couldn't start Microsoft sign-in: ${error.message}`, true);
+});
+
+// Coming back from Microsoft with an error (for example, consent refused or the provider is off).
+{
+  const params = new URLSearchParams(location.hash.slice(1) || location.search);
+  const desc = params.get("error_description");
+  if (desc) {
+    const msg = desc.replace(/\+/g, " ");
+    // Show it once the auth screen is up, then tidy the address bar.
+    setTimeout(() => authMsg(/provider is not enabled|Unsupported provider/i.test(msg)
+      ? "Microsoft sign-in isn't turned on yet. An admin must enable the Azure provider in Supabase (see the README)."
+      : `Microsoft sign-in failed: ${msg}`, true), 0);
+    history.replaceState(null, "", location.pathname);
+  }
+}
 
 $$("[data-signout]").forEach((b) => b.addEventListener("click", () => sb.auth.signOut()));
 
@@ -533,6 +564,7 @@ function fillFilterOptions() {
   const kv = kwSel.value, sv = srcSel.value;
   const l = currentList();
   const opts = (kind) => state.keywords.filter((k) => (k.kind ?? "topic") === kind && (!l || l.ids.has(k.id)))
+    .sort((a, b) => byName(a.term, b.term))
     .map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
   const topics = l ? "" : opts("topic"), companies = opts("company");
   kwSel.innerHTML = `<option value="">All keywords &amp; companies</option>`
@@ -636,7 +668,8 @@ function visibleWatch() {
   const q = $("#w-q").value.trim().toLowerCase(), activeOnly = $("#w-active").checked;
   return watch.rows.filter((r) => (!cat || r.category === cat) && (!region || r.region === region)
     && (!activeOnly || r.enabled)
-    && (!q || r.term.toLowerCase().includes(q) || r.ticker.toLowerCase().includes(q)));
+    && (!q || r.term.toLowerCase().includes(q) || r.ticker.toLowerCase().includes(q)))
+    .sort((a, b) => byName(a.term, b.term));
 }
 
 function trendText(now, before) {

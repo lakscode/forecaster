@@ -280,6 +280,7 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
       const all = await ds.companies();
       const companies = (list ? all.filter((c) => c.lists.includes(list.id)) : all)
+        .sort((a, b) => a.term.localeCompare(b.term, "en", { sensitivity: "base", numeric: true }))
         .map(({ term, category, ticker, region, enabled }) => ({ company: term, category, ticker, region, active: enabled }));
       return { watchlist: list?.name ?? "All companies", ...defaultNote(choice), count: companies.length, companies };
     }

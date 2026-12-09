@@ -191,6 +191,9 @@ dialog .tbl { margin-bottom: 14px; }
 .auth-card form { display: flex; flex-direction: column; gap: 12px; }
 .auth-card input { width: 100%; }
 .auth-card .btn { width: 100%; }
+.ms-btn { display: inline-flex; align-items: center; justify-content: center; gap: 10px; font-weight: 600; padding: 10px 14px; }
+.auth-or { display: flex; align-items: center; gap: 10px; margin: 16px 0 12px; color: var(--muted, #6b7280); font-size: 12px; }
+.auth-or::before, .auth-or::after { content: ""; flex: 1; border-top: 1px solid var(--border); }
 .auth-alt { display: flex; justify-content: space-between; margin-top: 14px; font-size: 13px; }
 .auth-msg { font-size: 13px; min-height: 18px; margin-top: 10px; }
 .auth-msg.err { color: var(--err-ink); }
