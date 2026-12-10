@@ -103,7 +103,7 @@ async function invoke(body) {
   // Always send the user's token explicitly. getSession() also refreshes it if it is about to expire.
   const { data: auth } = await sb.auth.getSession();
   const token = auth.session?.access_token ?? currentToken;
-  if (!token) throw new AppError("You're signed out. Sign in again to continue.", { function: "collect", action: body.action });
+  if (!token) throw new AppError("You're signed out. Sign in again to continue.", { function: "collect", action: body.action, status: 401 });
   const { data, error } = await sb.functions.invoke("collect", { body, headers: { Authorization: `Bearer ${token}` } });
   if (!error) return data;
   if (error.name === "FunctionsFetchError") {
@@ -166,8 +166,47 @@ function triggerOf(e) {
   if (e.type === "submit") return e.submitter ?? e.target.querySelector("button:not([type=button])");
   return e.target instanceof Element ? e.target.closest("button, input[type=checkbox]") : null;
 }
+/** The request had no valid sign-in: no token, an expired one, or the anonymous role. */
+const isAuthError = (err) => {
+  const d = err?.details ?? {};
+  return d.status === 401 || d.code === "PGRST301" || d.code === "PGRST303" || /JWT expired/i.test(d.message ?? "");
+};
+
+// ------------------------------------------------------------------ expired sessions
+// When the sign-in has expired and can't be renewed, sign out and say so on the sign-in screen.
+const EXPIRED_KEY = "forecaster.expired";
+let signingOut = false; // true while the person signs out themselves (no "expired" message then)
+
+async function sessionExpired(context) {
+  if (signingOut) return;
+  signingOut = true;
+  console.warn(`[Forecaster] Session expired${context ? ` (while trying to ${context})` : ""}: signing out`);
+  sessionStorage.setItem(EXPIRED_KEY, "1");
+  await sb.auth.signOut({ scope: "local" }).catch(() => {}); // local: the server session is already gone
+  location.reload();
+}
+
+/**
+ * A request was refused for lack of a valid sign-in. Often the token just lapsed (the computer slept)
+ * and can be renewed: renew and retry once. If there's no session to renew, or it's refused again, the
+ * session has expired: sign out. The failed request changed nothing, so retrying it is safe.
+ */
+async function renewAndRetry(fn, args, context) {
+  const { data } = await sb.auth.getSession(); // renews a token that has expired or is about to
+  if (!data.session) return sessionExpired(context);
+  currentToken = data.session.access_token;
+  try {
+    await fn(...args);
+  } catch (err) {
+    if (isAuthError(err)) return sessionExpired(context);
+    if (context.startsWith("refresh")) console.warn(`[Forecaster] "${context}" failed`, err);
+    else showError(err, context);
+  }
+}
+
 const guard = (fn, context = "") => async (...args) => {
   const quiet = context.startsWith("refresh");
+  if (quiet && (!currentToken || !state.user || signingOut)) return; // signed out: nothing to refresh
   const el = quiet ? null : triggerOf(args[0]);
   if (el?.classList.contains("is-busy")) return; // still working on the previous click
   if (!quiet) setBusy(1);
@@ -176,7 +215,8 @@ const guard = (fn, context = "") => async (...args) => {
   try {
     await fn(...args);
   } catch (err) {
-    showError(err, context);
+    if (isAuthError(err)) await renewAndRetry(fn, args, context);
+    else showError(err, context);
   } finally {
     if (!quiet) setBusy(-1);
     el?.classList.remove("is-busy");
@@ -292,10 +332,27 @@ $("#auth-microsoft").addEventListener("click", async () => {
   }
 }
 
-$$("[data-signout]").forEach((b) => b.addEventListener("click", () => sb.auth.signOut()));
+$$("[data-signout]").forEach((b) => b.addEventListener("click", () => {
+  signingOut = true;
+  sb.auth.signOut();
+}));
+
+// Back from an expired session: say why the sign-in screen is showing.
+if (sessionStorage.getItem(EXPIRED_KEY)) {
+  sessionStorage.removeItem(EXPIRED_KEY);
+  setTimeout(() => authMsg("Your session expired, so you've been signed out. Sign in again to continue."), 0);
+}
 
 async function onSession(session) {
   if (!session) {
+    // Signed out (or the session couldn't be renewed) after the workspace was loaded: start clean, so the
+    // timers and live updates of the old session stop.
+    if (state.booted) {
+      // Supabase ended the session itself (the sign-in couldn't be renewed), not the person signing out.
+      if (!signingOut) sessionStorage.setItem(EXPIRED_KEY, "1");
+      location.reload();
+      return;
+    }
     state.user = null;
     show("screen-auth");
     return;
