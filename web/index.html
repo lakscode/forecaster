@@ -98,9 +98,24 @@
       <input id="f-q" type="search" placeholder="Search mentions…">
       <label class="check"><input id="f-unread" type="checkbox"> Unread</label>
       <label class="check"><input id="f-starred" type="checkbox"> Starred</label>
+      <select id="f-deal" title="Kind of deal, as sorted by Claude">
+        <option value="">Any deal type</option>
+        <option value="acquisition">Acquisition</option>
+        <option value="merger">Merger</option>
+        <option value="funding">Funding round</option>
+        <option value="divestiture">Sale / divestiture</option>
+        <option value="ipo">IPO / listing</option>
+        <option value="joint_venture">Joint venture</option>
+        <option value="debt_financing">Debt financing</option>
+        <option value="property_deal">Property deal</option>
+        <option value="other">Other deal</option>
+      </select>
+      <label class="check" title="Show each story once, with the other outlets that reported it"><input id="f-grouped" type="checkbox" checked> Group same story</label>
+      <label class="check" title="Hide stories Claude sorted as not about a deal (stories not sorted yet stay visible)"><input id="f-deals" type="checkbox" checked> Hide non-deals</label>
     </div>
 
     <div class="tiles">
+      <div class="tile"><div class="tile-label">Stories</div><div class="tile-value" id="t-stories">–</div><div class="tile-sub" id="t-stories-sub"></div></div>
       <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="t-total">–</div></div>
       <div class="tile"><div class="tile-label">Unread</div><div class="tile-value" id="t-unread">–</div></div>
       <div class="tile"><div class="tile-label">Net sentiment</div><div class="tile-value" id="t-net">–</div><div class="tile-sub" id="t-net-sub"></div></div>
@@ -208,6 +223,7 @@
       </div>
       <input id="w-q" type="search" placeholder="Find a company…">
       <label class="check"><input id="w-active" type="checkbox"> Active only</label>
+      <label class="check" id="w-busy-wrap" title="Companies with more stories in the last 7 days than their usual week"><input id="w-busy" type="checkbox"> Busier than usual <span class="muted" id="w-busy-n"></span></label>
     </div>
 
     <div class="tiles">
@@ -226,7 +242,7 @@
       <div class="tbl-scroll">
       <table class="tbl watch">
         <thead><tr>
-          <th>Company</th><th>Category</th><th class="num">Mentions</th><th>Trend</th><th>Sentiment</th>
+          <th>Company</th><th>Category</th><th class="num">Mentions</th><th>Trend</th><th title="Stories in the last 7 days against the company's usual week">Activity</th><th>Sentiment</th>
           <th>Keywords</th><th>Busiest channel</th><th>Last mention</th><th>Active</th><th></th>
         </tr></thead>
         <tbody id="w-list"></tbody>
@@ -236,13 +252,14 @@
 
     <div class="card">
       <h3>Add a company <span class="muted" id="w-add-target"></span></h3>
-      <p class="muted">Pick a company already tracked to add it to this list, or type a new name as it appears in the news. If the name is also an everyday word, add exclusions (comma-separated) to drop unrelated stories.</p>
+      <p class="muted">Pick a company already tracked to add it to this list, or type a new name as it appears in the news. Add other names it goes by (for example a fund or brand such as BREIT for Blackstone) so stories using those names count too; you can change them later with <b>Names</b> on its row. If a name is also an everyday word, add exclusions (comma-separated) to drop unrelated stories.</p>
       <form id="w-form" class="row-form">
         <input name="term" placeholder="Company name" required minlength="2" maxlength="200" list="w-companies" autocomplete="off">
         <datalist id="w-companies"></datalist>
         <input name="category" placeholder="Category (e.g. REIT)" maxlength="60" list="w-categories">
         <datalist id="w-categories"></datalist>
         <input name="ticker" placeholder="Ticker (optional)" maxlength="20" style="max-width:9rem">
+        <input name="aliases" placeholder="Other names, comma-separated (optional)" maxlength="1000" title="Other names the company goes by, such as a fund, a brand or a short name. Runs look for any of them.">
         <select name="region"><option value="US">US</option><option value="Canada">Canada</option><option value="">Other</option></select>
         <input name="exclude" placeholder="Exclude terms (optional)" maxlength="1000">
         <button class="btn primary">Add</button>
@@ -276,6 +293,16 @@
       <div id="catalogue-error" class="inline-error" hidden></div>
       <p class="muted">Channels marked <span class="pill warn">needs key</span> are skipped until their credentials are added as Edge Function secrets (<code>supabase secrets set …</code>).</p>
       <div id="src-list" class="src-grid"></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Channel health</h3>
+        <div class="seg" id="h-days"><button data-days="7">7 days</button><button data-days="30" class="on">30 days</button><button data-days="90">90 days</button></div></div>
+      <p class="muted">How each channel has done in recent runs: when a search on it last worked, how many of its searches failed, its latest problem, and what it found. Full error details are on the Logs tab.</p>
+      <div id="health-msg" class="inline-error" hidden></div>
+      <div class="tbl-scroll"><table class="tbl health">
+        <thead><tr><th>Channel</th><th>Health</th><th>Last worked</th><th>Failed searches</th><th>Latest problem</th><th class="num">Stories found</th><th class="num">Mentions</th></tr></thead>
+        <tbody id="health-list"></tbody>
+      </table></div>
     </div>
     <div class="card">
       <h3>Websites &amp; RSS feeds</h3>
@@ -398,6 +425,12 @@
         </fieldset>
       </form>
     </div>
+    <div class="card" id="ai-card">
+      <div class="card-head"><h3>AI sorting (Claude)</h3><span id="ai-state"></span></div>
+      <p class="muted">After each run, the same news reported by several outlets is grouped into one story. Claude then reads each new story and says whether it is really about a deal for the company, what kind of deal, its stage, the amount and the other party. Stories that only mention a company in passing are hidden on the dashboard (untick <b>Hide non-deals</b> to see them) and left out of email digests.</p>
+      <p class="muted" id="ai-detail"></p>
+      <div class="actions"><button class="btn" id="ai-organize" title="Group mentions from the last 7 days that have no story yet, and have Claude sort stories that are waiting">Sort the last 7 days now</button></div>
+    </div>
     <div class="card">
       <h3>Collection</h3>
       <p class="muted admin-note" hidden>Only admins can change these settings.</p>
@@ -451,6 +484,17 @@
     <label>Name <input name="name" required maxlength="80" autocomplete="off"></label>
     <label>Description (optional) <input name="description" maxlength="300" autocomplete="off"></label>
     <label class="check" id="wl-copy-wrap"><input type="checkbox" name="copy"> Start with the companies shown on the current list</label>
+    <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div>
+  </form>
+</dialog>
+<dialog id="co-dialog">
+  <form method="dialog" id="co-dialog-form" class="stack">
+    <h3>Names for <span id="co-dialog-name"></span></h3>
+    <label>Other names <span class="muted small">(comma-separated, up to 10)</span>
+      <input name="aliases" maxlength="1000" autocomplete="off" placeholder="e.g. BREIT, Blackstone Real Estate"></label>
+    <label>Ticker <input name="ticker" maxlength="20" autocomplete="off" placeholder="e.g. BX"></label>
+    <label>Exclude terms <span class="muted small">(comma-separated)</span> <input name="exclude" maxlength="1000" autocomplete="off"></label>
+    <p class="muted small">News, Reddit, YouTube and X searches look for any of these names in one query; Hacker News, Mastodon and Bluesky search the main name only. Your own sites and feeds count a story that uses any name, or the ticker written as $BX, NYSE: BX or (BX). Avoid very short or common names: they bring in unrelated stories.</p>
     <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div>
   </form>
 </dialog>

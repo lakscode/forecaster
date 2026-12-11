@@ -427,3 +427,13 @@ test("sendMail gets an app token, then posts to Graph sendMail for the sender ma
 
   await assert.rejects(sendMail({ ...ctx, env: {} }, ["a@restack.example"], { subject: "S", html: "", text: "" }), /Email is not set up/);
 });
+
+test("runs count each channel's searches and failures for the channel health panel", async () => {
+  const { store } = memoryStore(["hackernews", "web"]);
+  const ctx: Ctx = { fetch: fakeFetch([]), env: {}, userAgent: "test" };
+  const r = await runCollection(store, ctx, { runId: 40 });
+  assert.equal(r.summary.hackernews.searches, 1);
+  assert.equal(r.summary.hackernews.failed ?? 0, 0); // only stored when something failed
+  assert.equal(r.summary.web.searches, 2); // two feed downloads
+  assert.equal(r.summary.web.failed, 1); // "Broken" answered 503
+});

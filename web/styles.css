@@ -92,7 +92,7 @@ input[type=checkbox] { padding: 0; }
 .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .card-head h3 { margin: 0; }
 .actions { display: flex; gap: 8px; }
-.tiles { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 16px; }
+.tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 16px; }
 .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; }
 .tile-label { color: var(--text-secondary); font-size: 12px; text-transform: uppercase; letter-spacing: .5px; }
 .tile-value { font-size: 30px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
@@ -248,6 +248,11 @@ fieldset { border: 0; padding: 0; margin: 0; display: contents; }
 .tbl.watch td { font-size: 13px; vertical-align: middle; }
 .tbl.watch td.co b { display: block; }
 .tbl.watch td.co .small { white-space: nowrap; }
+.tbl.watch td.co .co-aka { display: block; white-space: normal; max-width: 22rem; }
+.pill.act-spike { background: var(--warn-bg); color: var(--warn-ink); font-weight: 600; }
+.pill.act-up { background: transparent; border: 1px solid currentColor; color: var(--warn-ink); }
+.tbl.health td { vertical-align: top; }
+.tbl.health .problem { max-width: 26rem; white-space: normal; }
 .tbl.watch tr.off td { opacity: .55; }
 .tbl.watch th.sortable { cursor: pointer; user-select: none; }
 .tbl.watch th.sortable:hover { color: var(--text-primary); }
@@ -281,6 +286,16 @@ optgroup { font-style: normal; font-weight: 600; }
 .wl-default.on { color: var(--brand); border-color: var(--brand); font-weight: 600; }
 .wl-pick .switch { display: inline-block; }
 .pill.match { background: transparent; border: 1px solid var(--border); color: var(--text-secondary); }
+/* Stories and Claude's sorting */
+.pill.deal { background: var(--ok-bg); color: var(--ok-ink); font-weight: 600; }
+.pill.nodeal { background: var(--grid); color: var(--text-secondary); }
+.mention.not-deal .m-title { color: var(--text-secondary); }
+.m-ai { margin: 6px 0 0; line-height: 1.45; }
+.m-ai::before { content: "Claude: "; color: var(--text-secondary); font-size: 12px; }
+.icon-btn.also-btn { margin-top: 6px; }
+.m-also { list-style: none; margin: 6px 0 0; padding: 0 0 0 12px; border-left: 2px solid var(--border); font-size: 13px; }
+.m-also li { padding: 3px 0; }
+.m-also .muted { font-size: 12px; margin-left: 6px; }
 button.pill.match { cursor: pointer; font: inherit; font-size: 12px; }
 button.pill.match:hover { color: var(--text-primary); border-color: var(--text-secondary); }
 .tbl.watch td.kws { max-width: 220px; }

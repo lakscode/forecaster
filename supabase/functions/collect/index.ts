@@ -4,17 +4,23 @@
 //   POST {action: "email_status"}      is Microsoft 365 email set up? (signed-in member)
 //   POST {action: "test_email", watchlist_id}  send a [Test] digest of the list's last 7 days to its recipients
 //   POST {action: "send_email", watchlist_id, period: "since_last"|"1"|"7"|"30"}  email the list's stories now
+//   POST {action: "ai_status"}         is AI sorting set up, and how many stories wait for it? (signed-in member)
+//   POST {action: "organize", days?}   group the last `days` (default 7) of ungrouped mentions into stories and
+//        sort pending stories with Claude, in the background (signed-in member)
 //   POST {action: "claude_run", watchlist_id, requester, days, via}  run a list for a Claude request and email
 //        the requester the list's stories; only from the "mcp" function (x-forecaster-internal = the secret key)
 // Deployed with --no-verify-jwt because pg_cron authenticates with a shared secret instead of a JWT;
 // user requests are verified below.
+import Anthropic from "npm:@anthropic-ai/sdk@1";
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { checkRequesterEmail, readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
-import { buildDigest, emailConfig, sendMail } from "../_shared/email.ts";
+import { type Activity, buildDigest, digestEntries, emailConfig, sendMail, type StoryInfo } from "../_shared/email.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
+import { groupStories, type GroupItem } from "../_shared/stories.ts";
+import { type Classify, type ClaudeReply, TRIAGE_MODEL, triageStories } from "../_shared/triage.ts";
 
 declare const EdgeRuntime: { waitUntil(p: Promise<unknown>): void };
 
@@ -46,6 +52,40 @@ function secretKey(): string {
 
 const CRON_SECRET = Deno.env.get("CRON_SECRET") ?? "";
 const BUDGET_MS = Number(Deno.env.get("RUN_BUDGET_SECONDS") ?? "120") * 1000;
+const TRIAGE_BUDGET_MS = Number(Deno.env.get("TRIAGE_BUDGET_SECONDS") ?? "45") * 1000;
+// The platform stops a function after this long (150 s on Supabase's free plan, 400 s on paid plans).
+const TIME_LIMIT_MS = Number(Deno.env.get("FUNCTION_TIME_LIMIT_SECONDS") ?? "150") * 1000;
+// Kept free at the end of a run for emailing the digest and saving the result.
+const RESERVE_MS = 25_000;
+
+/**
+ * Split one function invocation's time: searches, then Claude sorting, then email, all before the platform's
+ * limit. With sorting on, searches get less time (rotation covers the rest on later runs).
+ */
+function runBudgets(startedAt: number, ai: boolean) {
+  const usable = Math.max(30_000, TIME_LIMIT_MS - RESERVE_MS - (Date.now() - startedAt));
+  const triage = ai ? Math.min(TRIAGE_BUDGET_MS, Math.floor(usable / 2)) : 0;
+  return {
+    budgetMs: Math.min(BUDGET_MS, usable - triage),
+    triageBudgetMs: triage,
+    triageDeadline: Date.now() + usable,
+  };
+}
+const TRIAGE_MAX_STORIES = Number(Deno.env.get("TRIAGE_MAX_STORIES") ?? "120");
+
+/**
+ * AI sorting with Claude, when ANTHROPIC_API_KEY is set as a function secret; otherwise undefined and runs
+ * only group stories. Each request has its own time limit so one slow answer can't hold a run.
+ */
+function claudeClassifier(): Classify | undefined {
+  const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
+  if (!apiKey) return undefined;
+  // No SDK retries: a failed batch is retried on a later run, and a retry could overrun the function's time limit.
+  const client = new Anthropic({ apiKey, maxRetries: 0 });
+  // triageRequest() builds the Messages API body (beta endpoint, for the server-side fallback), sent as is.
+  return async (request, { timeoutMs }) =>
+    (await client.beta.messages.create(request as never, { timeout: timeoutMs })) as unknown as ClaudeReply;
+}
 
 const CORS = {
   "Access-Control-Allow-Origin": Deno.env.get("ALLOWED_ORIGIN") ?? "*",
@@ -66,7 +106,7 @@ function supabaseStore(db: SupabaseClient): Store {
     async keywords(keywordId, watchlistId) {
       // Topics plus companies on active watchlists, or one keyword, or one list (see collection_keywords()).
       return must(await db.rpc("collection_keywords", { p_keyword_id: keywordId ?? null, p_watchlist_id: watchlistId ?? null })) as
-        Array<{ id: number; term: string; exclude: string }>;
+        Array<{ id: number; term: string; exclude: string; aliases?: string[]; ticker?: string }>;
     },
     async topics() {
       return must(await db.from("keywords").select("id, term, exclude").eq("kind", "topic").eq("enabled", true));
@@ -81,7 +121,7 @@ function supabaseStore(db: SupabaseClient): Store {
       if (!rows.length) return [];
       const r = await db.from("mentions")
         .upsert(rows, { onConflict: "keyword_id,dedupe_key", ignoreDuplicates: true })
-        .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched");
+        .select("id, keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched");
       return must(r) as MentionRow[];
     },
     async settings() {
@@ -109,6 +149,32 @@ function supabaseStore(db: SupabaseClient): Store {
         for (const r of rows) out.set(`${r.keyword_id}:${r.source}`, Date.parse(r.last_checked_at));
         if (rows.length < 1000) return out;
       }
+    },
+    async groupingCandidates(keywordIds, sinceIso) {
+      const out: GroupItem[] = [];
+      for (let i = 0; i < keywordIds.length; i += 100) {
+        for (let from = 0; from < 5000; from += 1000) {
+          const rows = must(await db.from("mentions").select("id, keyword_id, title, ts, story_id")
+            .in("keyword_id", keywordIds.slice(i, i + 100)).gte("ts", sinceIso)
+            .order("id").range(from, from + 999)) as Array<{ id: number; keyword_id: number; title: string; ts: string; story_id: number | null }>;
+          out.push(...rows.map((r) => ({ ...r, ts: Date.parse(r.ts) })));
+          if (rows.length < 1000) break;
+        }
+      }
+      return out;
+    },
+    async applyStoryPlan(plan) {
+      if (!plan.join.length && !plan.create.length) return [];
+      return (must(await db.rpc("assign_stories", { p_join: plan.join, p_new: plan.create })) ?? []) as number[];
+    },
+    async pendingStories(limit) {
+      return must(await db.rpc("stories_to_triage", { p_limit: limit })) ?? [];
+    },
+    async saveTriage(results, model) {
+      must(await db.rpc("save_triage", { p: results, p_model: model }));
+    },
+    async triageFailed(ids, error) {
+      must(await db.rpc("triage_failed", { p_ids: ids, p_error: error }));
     },
     async markChecked(pairs) {
       const now = new Date().toISOString();
@@ -190,14 +256,19 @@ async function emailWatchlist(db: SupabaseClient, ctx: Ctx, log: Logger, runId: 
       log.warn("email", `Digest for "${wl.name}" not sent: Microsoft 365 email isn't set up`, { missing: cfg.missing });
       return;
     }
-    const ids = [...new Set(rows.map((r) => r.keyword_id))];
-    const { data: kws } = await db.from("keywords").select("id, term").in("id", ids);
-    const companies = new Map<number, string>((kws ?? []).map((k) => [k.id, k.term]));
-    const digest = buildDigest({ listName: wl.name, rows, companies, appUrl: ctx.env.APP_URL });
+    const stories = await storyInfo(db, rows);
+    const { shown, setAside } = digestEntries(rows, stories);
+    if (!shown.length) {
+      status = `No new deal stories (Claude set aside ${setAside.length}): no email sent`;
+      return;
+    }
+    const digest = buildDigest({
+      listName: wl.name, rows, companies: await companyNames(db, rows), stories, activity: await listActivity(db, watchlistId, log), appUrl: ctx.env.APP_URL,
+    });
     await sendMail(ctx, to, digest);
     status = `Sent to ${to.length} recipient${to.length === 1 ? "" : "s"}`;
     await db.from("watchlists").update({ last_email_at: new Date().toISOString() }).eq("id", watchlistId);
-    log.info("email", `Digest for "${wl.name}" sent: ${rows.length} stor${rows.length === 1 ? "y" : "ies"}`, { to, subject: digest.subject });
+    log.info("email", `Digest for "${wl.name}" sent: ${shown.length} stor${shown.length === 1 ? "y" : "ies"}`, { to, subject: digest.subject });
   } catch (err) {
     status = `Failed: ${(err as Error)?.message ?? String(err)}`.slice(0, 300);
     log.error("email", "Could not send the watchlist digest", errorDetails(err));
@@ -224,6 +295,7 @@ function logSink(db: SupabaseClient) {
 }
 
 async function handle(req: Request): Promise<Response> {
+  const startedAt = Date.now();
   const body = await req.json().catch(() => ({}));
   const db = createClient(SUPABASE_URL, secretKey(), { auth: { persistSession: false, autoRefreshToken: false } });
   const log = new Logger(null, logSink(db));
@@ -274,6 +346,8 @@ async function handle(req: Request): Promise<Response> {
   const ctx: Ctx = { fetch, env, userAgent: env.SOCLISTEN_USER_AGENT || "REstackForecaster/1.0 (keyword monitor)" };
   if (action === "sources") return json(catalogue(env));
   if (action === "email_status") return json(emailConfig(await mailEnv(db, env)));
+  if (action === "ai_status") return await aiStatus(db);
+  if (action === "organize" && !isCron) return await organize(db, log, body, userEmail);
   if (action === "test_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, true);
   if (action === "send_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, false);
   if (action !== "run") return json({ error: `Unknown action "${action}"` }, 400);
@@ -316,7 +390,11 @@ async function handle(req: Request): Promise<Response> {
     keyword_id: keywordId, watchlist_id: watchlistId,
   });
   EdgeRuntime.waitUntil((async () => {
-    const result = await runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId, watchlistId, budgetMs: BUDGET_MS, log });
+    const classify = claudeClassifier();
+    const result = await runCollection(supabaseStore(db), ctx, {
+      runId: run.id, keywordId, watchlistId, log, classify, triageMaxStories: TRIAGE_MAX_STORIES,
+      ...runBudgets(startedAt, Boolean(classify)),
+    });
     if (watchlistId && !keywordId) await emailWatchlist(db, ctx, log.withRun(run.id), run.id, watchlistId, result.rows);
   })());
   return json({ started: true, run_id: run.id }, 202);
@@ -335,7 +413,7 @@ async function listStories(db: SupabaseClient, watchlistId: number, since: Date)
   const ids = (members ?? []).map((m) => m.keyword_id);
   if (!ids.length) return [];
   const { data, error } = await db.from("mentions")
-    .select("keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched")
+    .select("id, keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched, story_id")
     .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(200);
   if (error) throw new Error(error.message);
   return (data ?? []) as MentionRow[];
@@ -346,12 +424,43 @@ async function companyNames(db: SupabaseClient, rows: MentionRow[]): Promise<Map
   return new Map((kws ?? []).map((k) => [k.id, k.term]));
 }
 
+/** Every name of each company (term, aliases, ticker), for grouping headlines into stories. */
+async function groupingNames(db: SupabaseClient, rows: MentionRow[]): Promise<Map<number, string>> {
+  const { data, error } = await db.from("keywords").select("id, term, aliases, ticker").in("id", [...new Set(rows.map((r) => r.keyword_id)), 0]);
+  if (error) throw new Error(`Could not read company names: ${error.message}`);
+  return new Map((data ?? []).map((k) => [k.id, [k.term, ...(k.aliases ?? []), k.ticker ?? ""].join(" ")]));
+}
+
+/** The list's companies' activity this week against their usual week; [] if it can't be read (the email still goes). */
+async function listActivity(db: SupabaseClient, watchlistId: number, log: Logger): Promise<Activity[]> {
+  const { data, error } = await db.rpc("company_activity", { p_watchlist_id: watchlistId });
+  if (error) {
+    log.warn("email", "Could not read company activity; the digest leaves it out", { error: error.message });
+    return [];
+  }
+  return (data ?? []) as Activity[];
+}
+
+/** The stories these rows belong to, with Claude's verdicts, for the digest. */
+async function storyInfo(db: SupabaseClient, rows: MentionRow[]): Promise<Map<number, StoryInfo>> {
+  const ids = [...new Set(rows.map((r) => r.story_id).filter((id): id is number => typeof id === "number"))];
+  const out = new Map<number, StoryInfo>();
+  for (let i = 0; i < ids.length; i += 200) {
+    const { data, error } = await db.from("stories").select("id, relevant, deal_type, stage, amount, counterparty, summary")
+      .in("id", ids.slice(i, i + 200));
+    if (error) throw new Error(`Could not read stories: ${error.message}`);
+    for (const s of data ?? []) out.set(s.id, s as StoryInfo);
+  }
+  return out;
+}
+
 /**
  * A run asked for through Claude: the connector (requester = the token's owner) or the @claude GitHub
  * Action (requester = the commenter, resolved by the workflow). The requester's email must be in the allowed
  * domain from Settings. Runs the list, then emails the requester the list's stories from the last `days`.
  */
 async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, unknown>): Promise<Response> {
+  const startedAt = Date.now();
   const via = body.via === "github" ? "the @claude GitHub Action" : "the Claude connector";
   const { data: settings } = await db.from("app_settings").select("allowed_email_domain").eq("id", 1).maybeSingle();
   const who = checkRequesterEmail(String(body.requester ?? ""), settings?.allowed_email_domain);
@@ -385,7 +494,11 @@ async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, u
   EdgeRuntime.waitUntil((async () => {
     let rows: MentionRow[] = [];
     try {
-      rows = (await runCollection(supabaseStore(db), ctx, { runId: run.id, keywordId: null, watchlistId: watchlistId as number, budgetMs: BUDGET_MS, log })).rows;
+      const classify = claudeClassifier();
+      rows = (await runCollection(supabaseStore(db), ctx, {
+        runId: run.id, keywordId: null, watchlistId: watchlistId as number, log, classify, triageMaxStories: TRIAGE_MAX_STORIES,
+        ...runBudgets(startedAt, Boolean(classify)),
+      })).rows;
     } catch (err) {
       runLog.error("run", "Run requested through Claude failed; emailing the stories collected so far", errorDetails(err));
     }
@@ -393,7 +506,10 @@ async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, u
     let status: string;
     try {
       const stories = await listStories(db, watchlistId as number, new Date(Date.now() - days * 86_400_000));
-      const digest = buildDigest({ listName: wl.name, rows: stories, companies: await companyNames(db, stories), appUrl: ctx.env.APP_URL });
+      const digest = buildDigest({
+        listName: wl.name, rows: stories, companies: await companyNames(db, stories), stories: await storyInfo(db, stories),
+        activity: await listActivity(db, watchlistId as number, runLog), appUrl: ctx.env.APP_URL,
+      });
       digest.subject = `${digest.subject} · last ${days === 1 ? "24 hours" : `${days} days`}`;
       await sendMail(ctx, [who.email], digest);
       status = `Sent to requester ${who.email}`;
@@ -407,6 +523,64 @@ async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, u
     await runLog.flush();
   })());
   return json({ started: true, run_id: run.id, watchlist: wl.name, email_to: who.email, days }, 202);
+}
+
+/** Is AI sorting set up, and how much is waiting: stories to sort, recent mentions not yet grouped. */
+async function aiStatus(db: SupabaseClient): Promise<Response> {
+  const weekAgo = new Date(Date.now() - 7 * 86_400_000).toISOString();
+  const [pending, ungrouped, failed] = await Promise.all([
+    db.from("stories").select("id", { count: "exact", head: true }).eq("triage_status", "pending"),
+    db.from("mentions").select("id", { count: "exact", head: true }).is("story_id", null).gte("ts", weekAgo),
+    db.from("stories").select("triage_error, triaged_at").eq("triage_status", "failed").order("id", { ascending: false }).limit(1),
+  ]);
+  return json({
+    configured: Boolean(Deno.env.get("ANTHROPIC_API_KEY")),
+    model: TRIAGE_MODEL,
+    pending: pending.count ?? 0,
+    ungrouped_7d: ungrouped.count ?? 0,
+    last_error: failed.data?.[0]?.triage_error ?? "",
+  });
+}
+
+/**
+ * Group recent mentions that have no story yet (collected before stories existed, or left over when grouping
+ * failed), then sort pending stories with Claude. Runs in the background; progress goes to the Logs tab.
+ */
+async function organize(db: SupabaseClient, log: Logger, body: Record<string, unknown>, userEmail?: string): Promise<Response> {
+  const startedAt = Date.now();
+  const days = Math.min(30, Math.max(1, Math.round(Number(body.days ?? 7)) || 7));
+  const { data: running } = await db.from("runs").select("id").eq("status", "running").limit(1);
+  if (running?.length) return json({ error: "A collection run is in progress; it sorts its own stories. Try again when it finishes." }, 409);
+  const classify = claudeClassifier();
+  const store = supabaseStore(db);
+  log.info("stories", `Sorting of the last ${days} day(s) requested by ${userEmail ?? "a member"}`, { days, ai: Boolean(classify) });
+  EdgeRuntime.waitUntil((async () => {
+    try {
+      const since = new Date(Date.now() - days * 86_400_000).toISOString();
+      const fresh: MentionRow[] = [];
+      for (let from = 0; from < 5000; from += 1000) {
+        const { data, error } = await db.from("mentions").select("id, keyword_id, title, ts").is("story_id", null)
+          .gte("ts", since).order("id").range(from, from + 999);
+        if (error) throw new Error(error.message);
+        fresh.push(...(data ?? []).map((m) => ({ id: m.id, keyword_id: m.keyword_id, title: m.title, published_at: m.ts }) as MentionRow));
+        if ((data ?? []).length < 1000) break;
+      }
+      if (fresh.length) await groupStories(store, fresh, await groupingNames(db, fresh), log);
+      else log.info("stories", "No ungrouped mentions in that period");
+      if (classify) {
+        // Nothing else runs in this call, so sorting may use the rest of the time limit.
+        const budgetMs = startedAt + TIME_LIMIT_MS - RESERVE_MS - Date.now();
+        await triageStories(store as Required<Store>, classify, { budgetMs, maxStories: TRIAGE_MAX_STORIES * 2, log });
+      } else {
+        log.info("ai", "AI sorting is off: set the ANTHROPIC_API_KEY function secret to have Claude sort stories");
+      }
+    } catch (err) {
+      log.error("stories", `Sorting recent stories failed: ${(err as Error)?.message ?? String(err)}`, errorDetails(err));
+    } finally {
+      await log.flush();
+    }
+  })());
+  return json({ started: true, days, ai: Boolean(classify) }, 202);
 }
 
 const PERIODS: Record<string, { days: number | null; label: string }> = {
@@ -439,10 +613,15 @@ async function sendListEmail(
     : new Date(Date.now() - (period.days ?? 7) * 86_400_000);
   const label = period.days === null && !wl.last_email_at ? "in the last 7 days (no email sent before)" : period.label;
   const rows = await listStories(db, watchlistId as number, since);
-  if (!rows.length && !test) {
-    return json({ error: `No new stories for "${wl.name}" ${label}, so nothing was sent.`, empty: true }, 409);
+  const stories = await storyInfo(db, rows);
+  const { shown, setAside } = digestEntries(rows, stories);
+  if (!shown.length && !test) {
+    const why = setAside.length ? ` (Claude set aside ${setAside.length} as not about a deal)` : "";
+    return json({ error: `No new deal stories for "${wl.name}" ${label}${why}, so nothing was sent.`, empty: true }, 409);
   }
-  const digest = buildDigest({ listName: wl.name, rows, companies: await companyNames(db, rows), appUrl: ctx.env.APP_URL });
+  const digest = buildDigest({
+    listName: wl.name, rows, companies: await companyNames(db, rows), stories, activity: await listActivity(db, watchlistId as number, log), appUrl: ctx.env.APP_URL,
+  });
   if (test) digest.subject = `[Test] ${digest.subject}`;
   try {
     await sendMail(ctx, wl.email_to, digest);
@@ -452,10 +631,10 @@ async function sendListEmail(
     return json({ error: (err as Error).message }, 502);
   }
   if (!test) await db.from("watchlists").update({ last_email_at: new Date().toISOString() }).eq("id", watchlistId);
-  log.info("email", `${test ? "Test email" : "Email"} for "${wl.name}" sent by ${userEmail ?? "a member"}: ${rows.length} stor${rows.length === 1 ? "y" : "ies"} ${label}`,
-    { to: wl.email_to, stories: rows.length, since: since.toISOString(), subject: digest.subject });
+  log.info("email", `${test ? "Test email" : "Email"} for "${wl.name}" sent by ${userEmail ?? "a member"}: ${shown.length} stor${shown.length === 1 ? "y" : "ies"} ${label}`,
+    { to: wl.email_to, stories: shown.length, set_aside: setAside.length, since: since.toISOString(), subject: digest.subject });
   await log.flush();
-  return json({ sent: true, to: wl.email_to, stories: rows.length, period: label });
+  return json({ sent: true, to: wl.email_to, stories: shown.length, set_aside: setAside.length, period: label });
 }
 
 Deno.serve(async (req) => {

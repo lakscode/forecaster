@@ -6,6 +6,7 @@
 // Deployed with --no-verify-jwt: the gateway can't check Forecaster tokens; we do it here.
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { BY_KEY } from "../_shared/collectors.ts";
+import { dealLine } from "../_shared/email.ts";
 import { type DataSource, handleMcp, type Story, ToolError } from "../_shared/mcp.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
@@ -56,10 +57,10 @@ function dataSource(db: SupabaseClient, caller: Caller): DataSource {
       }));
     },
     async companies() {
-      const rows = must(await db.from("keywords").select("id, term, category, ticker, region, enabled, watchlist_companies(watchlist_id)")
+      const rows = must(await db.from("keywords").select("id, term, aliases, category, ticker, region, enabled, watchlist_companies(watchlist_id)")
         .eq("kind", "company").order("term")) as Array<Record<string, any>>;
       return rows.map((c) => ({
-        id: c.id, term: c.term, category: c.category, ticker: c.ticker, region: c.region, enabled: c.enabled,
+        id: c.id, term: c.term, aliases: c.aliases ?? [], category: c.category, ticker: c.ticker, region: c.region, enabled: c.enabled,
         lists: (c.watchlist_companies ?? []).map((w: { watchlist_id: number }) => w.watchlist_id),
       }));
     },
@@ -69,11 +70,15 @@ function dataSource(db: SupabaseClient, caller: Caller): DataSource {
     async watchlistStats(watchlistId, days) {
       return must(await db.rpc("watchlist_stats", { p_days: days, p_watchlist_id: watchlistId })) ?? [];
     },
+    async activity(watchlistId) {
+      return must(await db.rpc("company_activity", { p_watchlist_id: watchlistId })) ?? [];
+    },
     async mentions(f, limit) {
       const { matched, ...filter } = f;
-      // Same RPC and order as the dashboard's story list.
-      let q = db.rpc("filtered_mentions", { f: filter }, { count: "exact" })
-        .select("title, url, source, source_name, published_at, fetched_at, sentiment_label, matched, snippet, starred, keywords(term)");
+      // Same RPC and order as the dashboard's grouped story list: one row per story.
+      let q = db.rpc("story_mentions", { f: filter }, { count: "exact" })
+        .select("title, url, source, source_name, published_at, fetched_at, sentiment_label, matched, snippet, starred, keywords(term), " +
+          "stories(relevant, deal_type, stage, amount, counterparty, summary, source_count)");
       if (matched) q = q.contains("matched", [matched]);
       const { data, error, count } = await q.order("ts", { ascending: false }).order("id", { ascending: false }).limit(limit);
       if (error) throw new Error(error.message);
@@ -82,6 +87,10 @@ function dataSource(db: SupabaseClient, caller: Caller): DataSource {
         title: m.title, url: m.url, company: m.keywords?.term ?? "", source: BY_KEY.get(m.source)?.label ?? m.source,
         outlet: m.source_name, published_at: m.published_at, collected_at: m.fetched_at, sentiment: m.sentiment_label,
         keywords: m.matched ?? [], snippet: m.snippet, starred: m.starred,
+        ...(m.stories ? {
+          outlets_reporting: m.stories.source_count,
+          ...(m.stories.relevant === null ? {} : { deal: m.stories.relevant ? dealLine(m.stories) : "not a deal", ai_summary: m.stories.summary }),
+        } : {}),
       }));
       return { stories, total: count ?? stories.length };
     },

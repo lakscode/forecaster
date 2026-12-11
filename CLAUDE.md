@@ -11,7 +11,8 @@ product name **REstack Forecaster**, font **Roboto Slab**.
   applied; add a new `YYYYMMDDHHMMSS_name.sql`. Check `npx supabase migration list --linked` when unsure.
 - `supabase/functions/_shared/` — dependency-free TypeScript shared by the functions (runs in Deno and in
   Node for tests): `collectors.ts` (channels), `runner.ts` (a run), `text.ts`, `feed.ts`, `schedule.ts`,
-  `email.ts` (digest + Microsoft Graph), `log.ts`, `auth.ts`, `mcp.ts` (Claude connector protocol + tools).
+  `email.ts` (digest + Microsoft Graph), `log.ts`, `auth.ts`, `mcp.ts` (Claude connector protocol + tools),
+  `stories.ts` (grouping the same news into stories), `triage.ts` (Claude sorts stories; the SDK call is injected).
 - `supabase/functions/collect/` — Edge Function: runs, cron, email actions. Deployed `--no-verify-jwt`
   (checks the user JWT or the cron secret itself).
 - `supabase/functions/mcp/` — Edge Function: MCP connector for Claude (bearer API tokens, read-only tools).
@@ -35,6 +36,8 @@ product name **REstack Forecaster**, font **Roboto Slab**.
 - Every dashboard action goes through `guard(fn, "verb the thing")` (error banner + busy indicator); contexts
   starting with "refresh" are background refreshes and stay quiet.
 - `web/app.js` has a browser copy of `nextRunAt` from `_shared/schedule.ts`; keep the two in step.
+  Same for `DEAL_LABELS` from `_shared/triage.ts` (also the deal-type options in `web/index.html` and `mcp.ts`).
+  Same for `parseAliases` from `_shared/text.ts`.
 - When editing code with scripts, don't use JavaScript `String.replace` with replacement strings containing
   `$` (it collapses `$$`); use an editor or Python `str.replace`.
 - Database functions are `security definer set search_path = ''` when they need elevated access, with
