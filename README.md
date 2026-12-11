@@ -32,6 +32,19 @@ supabase functions deploy mcp --no-verify-jwt
 
 The same steps are available as npm scripts: `npm run link`, `npm run db:push`, `npm run secrets:set`, `npm run functions:deploy` (or `npm run deploy` for the database and both functions together).
 
+**Automatic deployment from GitHub.** `.github/workflows/deploy.yml` runs the tests on every push to `master` that changes `supabase/`. If they pass, it applies new migrations with `supabase db push` and then redeploys both functions. You can also run it by hand from the repository's Actions tab (**Deploy Supabase > Run workflow**). Vercel deploys the dashboard from `master` separately.
+
+The workflow needs these repository secrets (Settings > Secrets and variables > Actions):
+
+| Secret | Value |
+|---|---|
+| `SUPABASE_ACCESS_TOKEN` | A personal access token of a project owner or admin, from supabase.com/dashboard/account/tokens |
+| `SUPABASE_DB_PASSWORD` | The project's database password |
+| `SUPABASE_PROJECT_ID` | The project ref (the ID in the project's URL) |
+| `ANTHROPIC_API_KEY` (optional) | Copied to the functions' secrets so Claude sorts stories |
+
+Other function secrets, such as channel API keys and Microsoft 365, are still set once with `npm run secrets:set`.
+
 4. **Turn on the schedule.** After you sign in as admin, go to Settings > Schedule and click **Turn on the scheduler**. Choose *Every few minutes* or *Daily at set times* in your time zone. The scheduler's shared secret is generated inside the database, so you no longer need to set `CRON_SECRET` or run `supabase/setup/vault.sql`.
 5. **Configure Auth.** In the Dashboard, go to Authentication > URL Configuration. Set the Site URL to wherever the dashboard will be hosted (for local use, `http://127.0.0.1:3000`). Leave **Confirm email** on, because the email-domain auto-approval below depends on it.
 6. **Configure the dashboard.** Copy `web/config.example.js` to `web/config.js` and fill in the project URL and the **publishable** key (`sb_publishable_…`) from Project Settings > API Keys. The dashboard refuses to start if it finds a secret key there.

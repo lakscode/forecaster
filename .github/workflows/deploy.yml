@@ -1,0 +1,76 @@
+# Deploy the Supabase side (database migrations + Edge Functions) when master changes.
+# Vercel deploys the dashboard (web/) from master by itself; the dashboard copes with a database that is a
+# few minutes behind, but this workflow pushes the database first so the new functions find their tables.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   SUPABASE_ACCESS_TOKEN  personal access token of a project owner/admin (supabase.com/dashboard/account/tokens)
+#   SUPABASE_DB_PASSWORD   the project's database password
+#   SUPABASE_PROJECT_ID    the project ref, e.g. abcdefghijklmnopqrst
+# Optional:
+#   ANTHROPIC_API_KEY      when set, copied to the functions' secrets so Claude sorts stories
+name: Deploy Supabase
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "supabase/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+# One deploy at a time; a newer push waits for the running one instead of racing it.
+concurrency:
+  group: deploy-supabase
+  cancel-in-progress: false
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm test
+      - run: node --check web/app.js
+
+  deploy:
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+      SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+      SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: supabase/setup-cli@v1
+        with:
+          version: latest
+
+      - name: Check secrets
+        run: |
+          missing=""
+          for v in SUPABASE_ACCESS_TOKEN SUPABASE_DB_PASSWORD SUPABASE_PROJECT_ID; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Add these repository secrets before deploying:$missing (Settings > Secrets and variables > Actions)"
+            exit 1
+          fi
+
+      - name: Link project
+        run: supabase link --project-ref "$SUPABASE_PROJECT_ID"
+
+      - name: Apply database migrations
+        run: supabase db push
+
+      - name: Set Claude API key for the functions
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        if: env.ANTHROPIC_API_KEY != ''
+        run: supabase secrets set ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" --project-ref "$SUPABASE_PROJECT_ID"
+
+      - name: Deploy Edge Functions
+        run: |
+          supabase functions deploy collect --no-verify-jwt --project-ref "$SUPABASE_PROJECT_ID"
+          supabase functions deploy mcp --no-verify-jwt --project-ref "$SUPABASE_PROJECT_ID"
