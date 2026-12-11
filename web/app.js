@@ -703,7 +703,9 @@ function fillFilterOptions() {
 // Companies are keywords of kind 'company'; watchlist_stats() returns per-company tracking figures.
 // Named lists live in watchlists / watchlist_companies; "all" shows every company.
 // listId: the list in use. defaultId: the member's default ("all", a list id or null), opened after sign-in.
-const watch = { days: 30, rows: [], lists: [], listId: localStorage.getItem("forecaster.watchlist"), defaultId: null };
+const watch = { days: 30, rows: [], lists: [], listId: localStorage.getItem("forecaster.watchlist"), defaultId: null, activity: new Map() };
+/** False when the database has no company_activity() yet (migration 20261211000002 not pushed). */
+let activityReady = true;
 const currentList = () => watch.lists.find((l) => String(l.id) === watch.listId) ?? null;
 const listName = (id) => watch.lists.find((l) => l.id === id)?.name ?? `list #${id}`;
 
@@ -766,8 +768,26 @@ $("#wl-default").addEventListener("click", toggleDefault);
 $("#f-default").addEventListener("click", toggleDefault);
 
 /** Keyword list behind the dashboard filter (topics and companies). */
+/**
+ * All keywords with each company's other names. aliasesReady turns false when the database doesn't have
+ * aliases yet (migration 20261211000001 not pushed): the page then works without them.
+ */
+let aliasesReady = true;
+async function fetchKeywords() {
+  if (aliasesReady) {
+    const res = await sb.from("keywords").select("id, term, kind, aliases, ticker, exclude").order("term");
+    if (res.error?.code !== "42703") return must(res); // 42703: no such column
+    aliasesReady = false;
+    console.warn("[Forecaster] Company aliases aren't in the database yet.", res.error.message);
+    $("#w-form [name=aliases]").hidden = true;
+  }
+  return must(await sb.from("keywords").select("id, term, kind").order("term"));
+}
+const keywordById = (id) => state.keywords.find((k) => k.id === Number(id));
+const aliasesOf = (id) => keywordById(id)?.aliases ?? [];
+
 async function reloadKeywordList() {
-  state.keywords = must(await sb.from("keywords").select("id, term, kind").order("term"));
+  state.keywords = await fetchKeywords();
   fillFilterOptions();
 }
 
@@ -775,7 +795,20 @@ async function loadWatchlist() {
   await loadWatchlists();
   if (!auto.email) loadEmailStatus();
   const l = currentList();
-  watch.rows = must(await sb.rpc("watchlist_stats", { p_days: watch.days, p_watchlist_id: l ? l.id : null })) ?? [];
+  const [rows, activity] = await Promise.all([
+    sb.rpc("watchlist_stats", { p_days: watch.days, p_watchlist_id: l ? l.id : null }).then(must),
+    activityReady ? sb.rpc("company_activity", { p_watchlist_id: l ? l.id : null }) : { data: [] },
+  ]);
+  watch.rows = rows ?? [];
+  if (activity.error?.code === "PGRST202") {
+    activityReady = false;
+    $("#w-busy-wrap").hidden = true;
+  } else if (activity.error) {
+    console.warn("[Forecaster] couldn't read company activity:", activity.error.message);
+  }
+  watch.activity = new Map((activity.data ?? []).map((a) => [a.keyword_id, a]));
+  const busyCount = [...watch.activity.values()].filter(isBusy).length;
+  $("#w-busy-n").textContent = busyCount ? `(${busyCount})` : "";
   $("#w-companies").innerHTML = state.keywords.filter((k) => k.kind === "company")
     .map((k) => `<option value="${esc(k.term)}">`).join("");
   const uniq = (key) => [...new Set(watch.rows.map((r) => r[key]).filter(Boolean))].sort();
@@ -793,8 +826,30 @@ function visibleWatch() {
   const q = $("#w-q").value.trim().toLowerCase(), activeOnly = $("#w-active").checked;
   return watch.rows.filter((r) => (!cat || r.category === cat) && (!region || r.region === region)
     && (!activeOnly || r.enabled)
-    && (!q || r.term.toLowerCase().includes(q) || r.ticker.toLowerCase().includes(q)))
+    && (!$("#w-busy").checked || isBusy(watch.activity.get(r.id)))
+    && (!q || r.term.toLowerCase().includes(q) || r.ticker.toLowerCase().includes(q)
+      || aliasesOf(r.id).some((a) => a.toLowerCase().includes(q))))
     .sort((a, b) => byName(a.term, b.term));
+}
+
+// ------------------------------------------------------------------ activity (company_activity())
+const isBusy = (a) => a?.level === "spike" || a?.level === "up";
+const ACTIVITY = {
+  spike: { cls: "act-spike", text: "▲ Spike" },
+  up: { cls: "act-up", text: "▲ Above usual" },
+  normal: { cls: "", text: "Usual" },
+  quiet: { cls: "", text: "▼ Quiet" },
+  new: { cls: "", text: "New" },
+};
+function activityCell(a) {
+  if (!a) return `<span class="muted">–</span>`;
+  const usual = Number(a.usual_week);
+  const tip = a.level === "new"
+    ? `${a.this_week} stories in the last 7 days. Under 2 weeks of history, so there's no usual level yet.`
+    : `${a.this_week} stories in the last 7 days; usually ${usual} a week (average of the ${a.history_weeks} weeks before). Stories Claude set aside as not deals don't count.`;
+  const { cls, text } = ACTIVITY[a.level] ?? ACTIVITY.normal;
+  return `<span class="pill ${cls}" title="${esc(tip)}">${text}</span><div class="muted small">${fmt.format(a.this_week)} this week${
+    a.level === "new" ? "" : ` · usually ${usual < 1 && usual > 0 ? "<1" : fmt.format(Math.round(usual * 10) / 10)}`}</div>`;
 }
 
 function trendText(now, before) {
@@ -852,20 +907,23 @@ function renderWatchlist() {
   const lists = (r) => (l ? "" : `<span class="muted small">${r.lists?.length ? esc(r.lists.map(listName).join(", ")) : "On no list"}</span>`);
   $("#w-list").innerHTML = rows.map((r) => `
     <tr data-id="${r.id}" class="${r.enabled ? "" : "off"}">
-      <td class="co"><b>${esc(r.term)}</b><span class="muted small">${esc([r.ticker, r.region].filter(Boolean).join(" · "))}</span>${lists(r)}</td>
+      <td class="co"><b>${esc(r.term)}</b><span class="muted small">${esc([r.ticker, r.region].filter(Boolean).join(" · "))}</span>${
+        aliasesOf(r.id).length ? `<span class="muted small co-aka" title="Other names searched and matched">Also: ${esc(aliasesOf(r.id).join(", "))}</span>` : ""}${lists(r)}</td>
       <td>${esc(r.category)}</td>
       <td class="num"><b>${fmt.format(r.mentions)}</b><div class="delta" title="${fmt.format(r.previous)} in the previous ${watch.days} days">${trendText(r.mentions, r.previous)}</div></td>
       <td>${sparkline(r.daily)}</td>
+      <td>${activityCell(watch.activity.get(r.id))}</td>
       <td>${sentimentCell(r)}</td>
       <td class="kws">${(r.keywords ?? []).map((k) =>
         `<button class="pill match w-kw" data-term="${esc(k.term)}" title="Show ${esc(r.term)} stories containing &quot;${esc(k.term)}&quot;">${esc(k.term)} ${fmt.format(k.n)}</button>`).join(" ") || '<span class="muted">–</span>'}</td>
       <td>${r.top_source ? esc(sourceLabel(r.top_source)) : '<span class="muted">–</span>'}</td>
       <td>${r.last_mention_at ? `<span title="${esc(r.last_mention_at)}">${timeAgo(r.last_mention_at)}</span>` : '<span class="muted">Not yet</span>'}</td>
       <td><label class="switch" title="Include in collection runs"><input type="checkbox" class="w-on" ${r.enabled ? "checked" : ""}><span></span></label></td>
-      <td class="actions-cell"><button class="btn w-view">Mentions</button> <button class="btn w-run">Run</button> ${l
+      <td class="actions-cell"><button class="btn w-view">Mentions</button> <button class="btn w-run">Run</button> ${aliasesReady
+        ? `<button class="btn w-names" title="Other names, ticker and exclusions">Names</button> ` : ""}${l
         ? `<button class="btn danger w-del" title="Take it off this list; it stays tracked and on any other lists">Remove</button>`
         : `<button class="btn danger w-del" title="Stop tracking it and delete its mentions">Delete</button>`}</td>
-    </tr>`).join("") || `<tr><td colspan="10" class="empty">${watch.rows.length ? "No companies match these filters."
+    </tr>`).join("") || `<tr><td colspan="11" class="empty">${watch.rows.length ? "No companies match these filters."
       : l ? "No companies on this list yet. Add one below." : "No companies tracked yet. Add one below."}</td></tr>`;
 }
 
@@ -883,7 +941,7 @@ $$("#w-days button").forEach((b) => b.addEventListener("click", () => {
   watch.days = Number(b.dataset.days);
   guard(loadWatchlist, "change the watchlist period")();
 }));
-["#w-category", "#w-region", "#w-active"].forEach((s) => $(s).addEventListener("change", renderWatchlist));
+["#w-category", "#w-region", "#w-active", "#w-busy"].forEach((s) => $(s).addEventListener("change", renderWatchlist));
 $("#w-q").addEventListener("input", renderWatchlist);
 
 $("#w-list").addEventListener("change", guard(async (e) => {
@@ -903,6 +961,7 @@ $("#w-list").addEventListener("click", guard(async (e) => {
   if (e.target.classList.contains("w-view")) openDashboard({ keywordId: row.id });
   else if (e.target.classList.contains("w-kw")) openDashboard({ keywordId: row.id, q: e.target.dataset.term });
   else if (e.target.classList.contains("w-run")) await startRun(row.id);
+  else if (e.target.classList.contains("w-names")) await editNames(row);
   else if (e.target.classList.contains("w-del")) {
     const l = currentList();
     if (l) {
@@ -934,9 +993,10 @@ $("#w-form").addEventListener("submit", guard(async (e) => {
     if (!l) throw new AppError(`"${existing.term}" is already tracked. Choose a list above to add it to that list.`);
     id = existing.id;
   } else {
+    const aliases = parseAliases(f.get("aliases") ?? "", term);
     const res = await sb.from("keywords").insert({
       term, kind: "company", category: f.get("category").trim(), ticker: f.get("ticker").trim().toUpperCase(),
-      region: f.get("region"), exclude: f.get("exclude").trim(),
+      region: f.get("region"), exclude: f.get("exclude").trim(), ...(aliases.length ? { aliases } : {}),
     }).select("id").single();
     if (res.error?.code === "23505") throw new AppError(`"${term}" is already tracked. Reload the page and try again.`, res.error);
     id = must(res).id;
@@ -952,12 +1012,50 @@ $("#w-form").addEventListener("submit", guard(async (e) => {
   toast(`${existing ? existing.term : term} added${l ? ` to "${l.name}"` : ""}. Press Run on its row to collect now.`);
 }, "add the company"));
 
+/** Same rules as parseAliases in supabase/functions/_shared/text.ts: comma/semicolon/line separated, ≤10, 2-100 chars. */
+function parseAliases(input, mainName = "") {
+  const main = mainName.trim().toLowerCase(), seen = new Set([main]), out = [];
+  for (const raw of String(input).split(/[,;\n]/)) {
+    const a = raw.trim();
+    if (a.length < 2 || a.length > 100 || seen.has(a.toLowerCase())) continue;
+    seen.add(a.toLowerCase());
+    out.push(a);
+  }
+  return out.slice(0, 10);
+}
+
+/** Edit a company's other names, ticker and exclusions. */
+async function editNames(row) {
+  const kw = keywordById(row.id) ?? {};
+  const dlg = $("#co-dialog"), form = $("#co-dialog-form");
+  $("#co-dialog-name").textContent = row.term;
+  form.elements.aliases.value = (kw.aliases ?? []).join(", ");
+  form.elements.ticker.value = kw.ticker ?? row.ticker ?? "";
+  form.elements.exclude.value = kw.exclude ?? "";
+  const saved = await new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "save"), { once: true });
+    dlg.showModal();
+    form.elements.aliases.focus();
+  });
+  if (!saved) return;
+  const typed = form.elements.aliases.value.split(/[,;\n]/).filter((a) => a.trim()).length;
+  const aliases = parseAliases(form.elements.aliases.value, row.term);
+  must(await sb.from("keywords").update({
+    aliases, ticker: form.elements.ticker.value.trim().toUpperCase(), exclude: form.elements.exclude.value.trim(),
+  }).eq("id", row.id));
+  await reloadKeywordList();
+  await loadWatchlist();
+  const dropped = typed - aliases.length;
+  toast(`Saved names for ${row.term}${dropped > 0 ? ` (${dropped} left out: duplicates, the main name, under 2 or over 100 characters, or past 10)` : ""}. They are used from the next run.`);
+}
+
 $("#w-export").addEventListener("click", () => {
-  const cols = ["company", "ticker", "category", "region", "active", `mentions_${watch.days}d`, `previous_${watch.days}d`,
-    "positive", "negative", "top_keywords", "busiest_channel", "last_mention"];
+  const cols = ["company", "other_names", "ticker", "category", "region", "active", `mentions_${watch.days}d`, `previous_${watch.days}d`,
+    "stories_last_7d", "usual_week", "activity", "positive", "negative", "top_keywords", "busiest_channel", "last_mention"];
   const slug = (currentList()?.name ?? "all-companies").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  downloadCsv(`watchlist-${slug || "list"}`, cols, visibleWatch().map((r) => [r.term, r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
-    r.mentions, r.previous, r.positive, r.negative, (r.keywords ?? []).map((k) => `${k.term} (${k.n})`).join("; "), r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
+  downloadCsv(`watchlist-${slug || "list"}`, cols, visibleWatch().map((r) => [r.term, aliasesOf(r.id).join("; "), r.ticker, r.category, r.region, r.enabled ? "yes" : "no",
+    r.mentions, r.previous, watch.activity.get(r.id)?.this_week ?? "", watch.activity.get(r.id)?.usual_week ?? "",
+    watch.activity.get(r.id)?.level ?? "", r.positive, r.negative, (r.keywords ?? []).map((k) => `${k.term} (${k.n})`).join("; "), r.top_source ? sourceLabel(r.top_source) : "", r.last_mention_at ?? ""]));
 });
 
 // Per-list schedule and email digest.
@@ -1273,7 +1371,9 @@ async function loadSources() {
     loadCatalogue(),
   ]);
   const on = new Map(enabled.map((r) => [r.key, r.enabled]));
+  state.sourceOn = on;
   fillFilterOptions();
+  guard(loadHealth, "refresh the channel health")();
   $("#src-list").innerHTML = state.sources.map((s) => `
     <div class="src">
       <div><div class="cat">${esc(s.category)}</div><b>${esc(s.label)}</b>
@@ -1293,8 +1393,76 @@ async function loadSources() {
 
 $("#src-list").addEventListener("change", guard(async (e) => {
   const key = e.target.dataset.src;
-  if (key) must(await sb.from("sources").update({ enabled: e.target.checked }).eq("key", key));
+  if (key) {
+    must(await sb.from("sources").update({ enabled: e.target.checked }).eq("key", key));
+    state.sourceOn?.set(key, e.target.checked);
+    renderHealth();
+  }
 }, "switch the channel on or off"));
+
+// ------------------------------------------------------------------ channel health (source_health())
+const health = { days: 30, rows: null, missing: false };
+
+async function loadHealth() {
+  const { data, error } = await sb.rpc("source_health", { p_days: health.days });
+  health.missing = error?.code === "PGRST202";
+  if (error && !health.missing) throw error;
+  health.rows = data ?? [];
+  renderHealth();
+}
+
+/** Health of one channel from its source_health() row. Error rate counts failed searches and downloads;
+ *  runs from before that was counted fall back to "runs that reported a problem". */
+function healthStatus(src, h, enabled) {
+  if (!enabled) return { cls: "", text: "Off", tip: "Switched off, so runs skip it." };
+  if (src && !src.configured) return { cls: "warn", text: "Needs key", tip: `Set ${src.missing.join(", ")} in the function secrets.` };
+  if (!h || (!h.runs && !h.last_ok_at)) return { cls: "", text: "Not run yet", tip: "No run has used this channel yet." };
+  if (!h.runs) return { cls: "", text: "Not run lately", tip: `No run used it in the last ${health.days} days.` };
+  const rate = h.searches ? h.failed / h.searches : h.runs_with_errors / h.runs;
+  const pct = `${Math.round(rate * 100)}%`;
+  const tip = h.searches ? `${h.failed} of ${h.searches} searches failed (${pct}).` : `${h.runs_with_errors} of ${h.runs} runs reported a problem.`;
+  if (rate >= 0.5) return { cls: "err", text: "Failing", tip };
+  if (rate >= 0.1) return { cls: "warn", text: "Some errors", tip };
+  return { cls: "ok", text: "Working", tip };
+}
+
+function renderHealth() {
+  const box = $("#health-msg");
+  box.hidden = !health.missing;
+  box.textContent = health.missing
+    ? "Channel health needs the latest database update. An admin should run npm run db:push (or the GitHub deploy)."
+    : "";
+  if (!health.rows) return;
+  const byKey = new Map(health.rows.map((h) => [h.source, h]));
+  const keys = [...state.sources.map((s) => s.key), ...health.rows.map((h) => h.source).filter((k) => !state.sources.some((s) => s.key === k))];
+  $("#health-list").innerHTML = keys.map((key) => {
+    const src = state.sources.find((s) => s.key === key);
+    const h = byKey.get(key);
+    const st = healthStatus(src, h, state.sourceOn?.get(key) ?? !!h);
+    const failed = !h?.runs ? `<span class="muted">–</span>`
+      : h.searches ? `${fmt.format(h.failed)} of ${fmt.format(h.searches)} <span class="muted">(${Math.round((h.failed / h.searches) * 100)}%)</span>`
+      : `<span class="muted" title="Older runs didn't count searches">${h.runs_with_errors} of ${h.runs} runs</span>`;
+    const lastErr = h?.last_error && h.runs_with_errors
+      ? `<div class="small">${esc(h.last_error)}</div><div class="muted small">${timeAgo(h.last_error_at)}</div>`
+      : `<span class="muted">None in the last ${health.days} days</span>`;
+    const deferred = h?.deferred ? `<div class="muted small" title="Searches left for the next run because time ran out">${fmt.format(h.deferred)} postponed for time</div>` : "";
+    return `<tr>
+      <td><b>${esc(src?.label ?? key)}</b>${src ? `<div class="muted small">${esc(src.category)}</div>` : ""}</td>
+      <td><span class="pill ${st.cls}" title="${esc(st.tip)}">${st.text}</span>${deferred}</td>
+      <td>${h?.last_ok_at ? `<span title="${esc(new Date(h.last_ok_at).toLocaleString())}">${timeAgo(h.last_ok_at)}</span>` : `<span class="muted">Never</span>`}</td>
+      <td>${failed}</td>
+      <td class="problem">${lastErr}</td>
+      <td class="num">${fmt.format(h?.stories ?? 0)}</td>
+      <td class="num">${fmt.format(h?.mentions ?? 0)}</td>
+    </tr>`;
+  }).join("") || `<tr><td colspan="7" class="empty">No channels yet.</td></tr>`;
+}
+
+$$("#h-days button").forEach((b) => b.addEventListener("click", () => {
+  $$("#h-days button").forEach((x) => x.classList.toggle("on", x === b));
+  health.days = Number(b.dataset.days);
+  guard(loadHealth, "change the channel health period")();
+}));
 
 $("#feed-form").addEventListener("submit", guard(async (e) => {
   e.preventDefault();
@@ -1949,7 +2117,7 @@ $("#run-now").addEventListener("click", guard(() => startRun(null, currentList()
 async function boot() {
   state.booted = true;
   const [keywords, settings] = await Promise.all([
-    sb.from("keywords").select("id, term, kind").order("term").then(must),
+    fetchKeywords(),
     sb.from("app_settings").select("*").eq("id", 1).single().then(must),
     loadCatalogue(),
   ]);

@@ -37,6 +37,7 @@ product name **REstack Forecaster**, font **Roboto Slab**.
   starting with "refresh" are background refreshes and stay quiet.
 - `web/app.js` has a browser copy of `nextRunAt` from `_shared/schedule.ts`; keep the two in step.
   Same for `DEAL_LABELS` from `_shared/triage.ts` (also the deal-type options in `web/index.html` and `mcp.ts`).
+  Same for `parseAliases` from `_shared/text.ts`.
 - When editing code with scripts, don't use JavaScript `String.replace` with replacement strings containing
   `$` (it collapses `$$`); use an editor or Python `str.replace`.
 - Database functions are `security definer set search_path = ''` when they need elevated access, with

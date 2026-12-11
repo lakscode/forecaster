@@ -248,6 +248,11 @@ fieldset { border: 0; padding: 0; margin: 0; display: contents; }
 .tbl.watch td { font-size: 13px; vertical-align: middle; }
 .tbl.watch td.co b { display: block; }
 .tbl.watch td.co .small { white-space: nowrap; }
+.tbl.watch td.co .co-aka { display: block; white-space: normal; max-width: 22rem; }
+.pill.act-spike { background: var(--warn-bg); color: var(--warn-ink); font-weight: 600; }
+.pill.act-up { background: transparent; border: 1px solid currentColor; color: var(--warn-ink); }
+.tbl.health td { vertical-align: top; }
+.tbl.health .problem { max-width: 26rem; white-space: normal; }
 .tbl.watch tr.off td { opacity: .55; }
 .tbl.watch th.sortable { cursor: pointer; user-select: none; }
 .tbl.watch th.sortable:hover { color: var(--text-primary); }

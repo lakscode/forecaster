@@ -12,7 +12,7 @@ function fakeData(def: Awaited<ReturnType<DataSource["defaultWatchlist"]>> = { i
       { id: 3, name: "Real Estate - US and Canada", description: "", enabled: true, companies: 20, schedule: "daily at 08:00 (America/Toronto)", recipients: 2, last_email_at: null },
     ],
     companies: async () => [
-      { id: 56, term: "Welltower", category: "REIT", ticker: "WELL", region: "US", enabled: true, lists: [1, 3] },
+      { id: 56, term: "Welltower", category: "REIT", ticker: "WELL", region: "US", enabled: true, lists: [1, 3], aliases: ["Welltower Healthcare"] },
       { id: 90, term: "Equinix", category: "REIT", ticker: "EQIX", region: "US", enabled: true, lists: [3] },
       { id: 91, term: "Zillow", category: "Portals", ticker: "Z", region: "US", enabled: true, lists: [1] },
     ],
@@ -104,6 +104,17 @@ test("search_stories passes the deal filters Claude's sorting adds", async () =>
   const bad = await call(ds, "search_stories", { watchlist: "all", deal_type: "spaceship" });
   assert.equal(bad.result.isError, true);
   assert.match(bad.result.content[0].text, /deal_type must be one of acquisition/);
+});
+
+test("companies are found by their other names, and list_companies shows them", async () => {
+  const { ds, asked } = fakeData();
+  const r = await call(ds, "search_stories", { company: "welltower healthcare" });
+  assert.equal(r.result.isError, false);
+  assert.equal(asked[0].f.keyword_id, 56);
+  const list = await call(ds, "list_companies", { watchlist: "all" });
+  const well = list.result.structuredContent.companies.find((c: any) => c.company === "Welltower");
+  assert.deepEqual(well.also_known_as, ["Welltower Healthcare"]);
+  assert.equal("also_known_as" in list.result.structuredContent.companies.find((c: any) => c.company === "Equinix"), false);
 });
 
 test("tool mistakes come back as tool errors Claude can read, not protocol errors", async () => {

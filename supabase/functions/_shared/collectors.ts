@@ -1,6 +1,6 @@
 // One collector per channel. Each turns a keyword into a list of Items.
 import { pageTitle, parseFeed } from "./feed.ts";
-import { anyQuery, containsTerm, digest, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
+import { anyQuery, type CompanyRef, digest, matchCompany, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
 
 export interface Item {
   url: string;
@@ -34,8 +34,12 @@ export interface Collector {
   filterLocally?: boolean;
   /** Rate-limited APIs whose calls queue one after another; the runner gives them their own lane. */
   serial?: boolean;
-  /** anyOf: keywords that should appear with the term; channels whose search supports OR put them in the query. */
-  search(ctx: Ctx, term: string, anyOf?: string[]): Promise<Item[]>;
+  /**
+   * anyOf: keywords that should appear with the term; channels whose search supports OR put them in the query.
+   * names: every name of the company (term first, then aliases); channels whose search supports OR look for any of
+   * them, the others search the term only.
+   */
+  search(ctx: Ctx, term: string, anyOf?: string[], names?: string[]): Promise<Item[]>;
 }
 
 // ---------------------------------------------------------------- http helpers
@@ -73,8 +77,8 @@ const googleNews: Collector = {
   key: "google_news", label: "Google News", category: "news", requires: [],
   site: "news.google.com", endpoint: "https://news.google.com/rss/search",
   description: "Google News search RSS. Free, no key.",
-  async search(ctx, term, anyOf = []) {
-    const res = await get(ctx, `https://news.google.com/rss/search?${qs({ q: anyQuery(term, anyOf), hl: "en-US", gl: "US", ceid: "US:en" })}`);
+  async search(ctx, term, anyOf = [], names = [term]) {
+    const res = await get(ctx, `https://news.google.com/rss/search?${qs({ q: anyQuery(names, anyOf), hl: "en-US", gl: "US", ceid: "US:en" })}`);
     return parseFeed(await res.text()).map((e) => ({
       url: e.link, title: e.title, snippet: truncate(stripHtml(e.summary)),
       sourceName: e.sourceName || "Google News", publishedAt: toIso(e.published),
@@ -96,8 +100,8 @@ const bingNews: Collector = {
   key: "bing_news", label: "Bing News", category: "news", requires: [],
   site: "bing.com/news", endpoint: "https://www.bing.com/news/search?format=rss",
   description: "Bing News search RSS. Free, no key.",
-  async search(ctx, term, anyOf = []) {
-    const res = await get(ctx, `https://www.bing.com/news/search?${qs({ q: anyQuery(term, anyOf), format: "rss", qft: 'sortbydate="1"' })}`);
+  async search(ctx, term, anyOf = [], names = [term]) {
+    const res = await get(ctx, `https://www.bing.com/news/search?${qs({ q: anyQuery(names, anyOf), format: "rss", qft: 'sortbydate="1"' })}`);
     return parseFeed(await res.text()).map((e) => ({
       url: unwrapBing(e.link), title: e.title, snippet: truncate(stripHtml(e.summary)),
       sourceName: e.sourceName || "Bing News", publishedAt: toIso(e.published),
@@ -113,10 +117,12 @@ const gdelt: Collector = {
   key: "gdelt", label: "GDELT (global news)", category: "news", requires: [], serial: true,
   site: "gdeltproject.org (worldwide online news)", endpoint: "https://api.gdeltproject.org/api/v2/doc/doc",
   description: "GDELT DOC 2.0: worldwide online news in 65 languages. Free, no key; rate-limited.",
-  search(ctx, term, anyOf = []) {
+  search(ctx, term, anyOf = [], names = [term]) {
+    // GDELT rejects words shorter than 3 characters, so short aliases are left out of its query.
+    const long = names.filter((n) => n.length >= 3);
     const job = gdeltChain.then(async () => {
       const url = `https://api.gdeltproject.org/api/v2/doc/doc?${qs({
-        query: anyQuery(term, anyOf), mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
+        query: anyQuery(long.length ? long : [term], anyOf), mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
       })}`;
       for (let attempt = 0; ; attempt++) {
         const wait = 5500 - (Date.now() - gdeltLast);
@@ -152,8 +158,8 @@ const newsApi: Collector = {
   key: "newsapi", label: "NewsAPI", category: "news", requires: ["NEWSAPI_KEY"],
   site: "newsapi.org (80,000+ news sources)", endpoint: "https://newsapi.org/v2/everything",
   description: "80,000+ news sources via newsapi.org. Needs NEWSAPI_KEY.",
-  async search(ctx, term, anyOf = []) {
-    const res = await get(ctx, `https://newsapi.org/v2/everything?${qs({ q: anyQuery(term, anyOf), sortBy: "publishedAt", pageSize: "50", language: "en" })}`,
+  async search(ctx, term, anyOf = [], names = [term]) {
+    const res = await get(ctx, `https://newsapi.org/v2/everything?${qs({ q: anyQuery(names, anyOf), sortBy: "publishedAt", pageSize: "50", language: "en" })}`,
       { headers: { "X-Api-Key": ctx.env.NEWSAPI_KEY! } });
     const data = await res.json();
     return (data.articles ?? []).map((a: Record<string, any>) => ({
@@ -178,7 +184,7 @@ const reddit: Collector = {
   key: "reddit", label: "Reddit", category: "social", requires: ["REDDIT_CLIENT_ID", "REDDIT_CLIENT_SECRET"],
   site: "reddit.com", endpoint: "https://oauth.reddit.com/search",
   description: "Reddit site-wide search, newest first. Needs REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET (free app at reddit.com/prefs/apps).",
-  async search(ctx, term, anyOf = []) {
+  async search(ctx, term, anyOf = [], names = [term]) {
     const token = await cachedToken("reddit", async () => {
       const res = await get(ctx, "https://www.reddit.com/api/v1/access_token", {
         method: "POST",
@@ -191,7 +197,7 @@ const reddit: Collector = {
       const body = await res.json();
       return { token: body.access_token, ttl: body.expires_in ?? 3600 };
     });
-    const res = await get(ctx, `https://oauth.reddit.com/search?${qs({ q: anyQuery(term, anyOf), sort: "new", limit: "50", raw_json: "1" })}`,
+    const res = await get(ctx, `https://oauth.reddit.com/search?${qs({ q: anyQuery(names, anyOf), sort: "new", limit: "50", raw_json: "1" })}`,
       { headers: { Authorization: `Bearer ${token}` } });
     const data = await res.json();
     return (data?.data?.children ?? []).map(({ data: p }: { data: Record<string, any> }) => ({
@@ -277,9 +283,9 @@ const youtube: Collector = {
   key: "youtube", label: "YouTube", category: "social", requires: ["YOUTUBE_API_KEY"],
   site: "youtube.com", endpoint: "https://www.googleapis.com/youtube/v3/search",
   description: "Newest matching videos via YouTube Data API v3. Needs YOUTUBE_API_KEY.",
-  async search(ctx, term, anyOf = []) {
+  async search(ctx, term, anyOf = [], names = [term]) {
     const res = await get(ctx, `https://www.googleapis.com/youtube/v3/search?${qs({
-      part: "snippet", q: anyQuery(term, anyOf, " | "), type: "video", order: "date", maxResults: "25", key: ctx.env.YOUTUBE_API_KEY!,
+      part: "snippet", q: anyQuery(names, anyOf, " | "), type: "video", order: "date", maxResults: "25", key: ctx.env.YOUTUBE_API_KEY!,
     })}`);
     return ((await res.json()).items ?? []).map((v: Record<string, any>) => ({
       url: `https://www.youtube.com/watch?v=${v.id?.videoId}`, title: stripHtml(v.snippet?.title),
@@ -293,9 +299,9 @@ const x: Collector = {
   key: "x", label: "X (Twitter)", category: "social", requires: ["X_BEARER_TOKEN"],
   site: "x.com", endpoint: "https://api.twitter.com/2/tweets/search/recent",
   description: "Recent posts via X API v2 recent search. Needs X_BEARER_TOKEN (paid tier).",
-  async search(ctx, term, anyOf = []) {
+  async search(ctx, term, anyOf = [], names = [term]) {
     const res = await get(ctx, `https://api.twitter.com/2/tweets/search/recent?${qs({
-      query: `${anyQuery(term, anyOf)} -is:retweet`, max_results: "50", "tweet.fields": "created_at,author_id",
+      query: `${anyQuery(names, anyOf)} -is:retweet`, max_results: "50", "tweet.fields": "created_at,author_id",
       expansions: "author_id", "user.fields": "username",
     })}`, { headers: { Authorization: `Bearer ${ctx.env.X_BEARER_TOKEN}` } });
     const data = await res.json();
@@ -323,19 +329,23 @@ export async function downloadFeed(ctx: Ctx, feed: Feed): Promise<string> {
   return (await get(ctx, feed.url)).text();
 }
 
-export async function matchFeed(feed: Feed, body: string, term: string): Promise<Item[]> {
+/** Items of a downloaded feed or page that name the company (any of its names, or its ticker). */
+export async function matchFeed(feed: Feed, body: string, company: string | CompanyRef): Promise<Item[]> {
+  const co = typeof company === "string" ? { term: company } : company;
   if (feed.kind === "rss") {
     return parseFeed(body)
       .map((e) => ({ e, text: stripHtml(e.summary) }))
-      .filter(({ e, text }) => containsTerm(`${e.title} ${text}`, term))
-      .map(({ e, text }) => ({
-        url: e.link || feed.url, title: e.title, snippet: truncate(snippetAround(text, term)),
+      .map((x) => ({ ...x, name: matchCompany(`${x.e.title} ${x.text}`, co) }))
+      .filter((x) => x.name !== null)
+      .map(({ e, text, name }) => ({
+        url: e.link || feed.url, title: e.title, snippet: truncate(snippetAround(text, name!)),
         author: e.author, sourceName: feed.name, publishedAt: toIso(e.published),
       }));
   }
   const text = stripHtml(body);
-  if (!containsTerm(text, term)) return [];
-  const snip = snippetAround(text, term);
+  const name = matchCompany(text, co);
+  if (name === null) return [];
+  const snip = snippetAround(text, name);
   // One mention per distinct passage, so new text on the same page is picked up as a new mention.
   return [{
     url: feed.url, title: pageTitle(body) || feed.name, snippet: truncate(snip), sourceName: feed.name,

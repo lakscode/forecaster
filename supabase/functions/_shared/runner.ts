@@ -7,12 +7,16 @@ import {
 import { errorDetails, Logger } from "./log.ts";
 import { safeGroupStories, type StoryStore } from "./stories.ts";
 import { type Classify, triageStories, type TriageStore } from "./triage.ts";
-import { containsTerm, isExcluded, matchTopics, parseExcludes, sentiment } from "./text.ts";
+import { companyNames, isExcluded, matchCompany, matchTopics, parseExcludes, sentiment } from "./text.ts";
 
 export interface Keyword {
   id: number;
   term: string;
   exclude: string;
+  /** Other names of a company (BREIT, Blackstone Real Estate); searched and matched like the term. */
+  aliases?: string[];
+  /** Matched when written as $BX, NYSE: BX or (BX). */
+  ticker?: string;
 }
 
 export interface Settings {
@@ -62,7 +66,11 @@ export interface Store extends Partial<StoryStore>, Partial<TriageStore> {
   topics?(): Promise<Keyword[]>;
 }
 
-export type Summary = Record<string, { new: number; errors: string[]; deferred?: number }>;
+/**
+ * Per channel: new mentions, distinct errors (at most 10), searches not run for lack of time (deferred), and
+ * searches (or feed downloads) attempted and failed, for the channel health panel (source_health()).
+ */
+export type Summary = Record<string, { new: number; errors: string[]; deferred?: number; searches?: number; failed?: number }>;
 
 export function toRows(kw: Keyword, source: string, items: Item[], filterLocally: boolean, topics?: Keyword[]): MentionRow[] {
   const excludes = parseExcludes(kw.exclude);
@@ -71,7 +79,7 @@ export function toRows(kw: Keyword, source: string, items: Item[], filterLocally
   for (const it of items) {
     if (!it.url || !/^https?:\/\//.test(it.url)) continue;
     const text = `${it.title ?? ""} ${it.snippet ?? ""}`;
-    if (filterLocally && !containsTerm(text, kw.term)) continue;
+    if (filterLocally && matchCompany(text, kw) === null) continue;
     if (isExcluded(text, excludes)) continue;
     const matched = topics ? matchTopics(text, topics) : undefined;
     if (matched && !matched.length) continue; // names the company but none of the keywords
@@ -139,10 +147,18 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
   const summary: Summary = {};
   const newRows: MentionRow[] = [];
   const keywordTerms = new Map<number, string>();
+  // Every name of each company (and its ticker), for grouping: headlines are compared without them.
+  const groupingNames = new Map<number, string>();
   const record = (source: string, added = 0, error?: string) => {
     const s = (summary[source] ??= { new: 0, errors: [] });
     s.new += added;
     if (error && !s.errors.includes(error) && s.errors.length < 10) s.errors.push(error);
+  };
+  /** Count one search (or feed download) for a channel, and whether it failed. */
+  const attempt = (source: string, failed = false) => {
+    const s = (summary[source] ??= { new: 0, errors: [] });
+    s.searches = (s.searches ?? 0) + 1;
+    if (failed) s.failed = (s.failed ?? 0) + 1;
   };
   let status = "ok";
 
@@ -153,7 +169,10 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     // With topic filtering on but no keywords, every result would be dropped: don't search at all.
     const keywords = topics && !topics.length ? [] : found;
     const topicTerms = topics?.map((t) => t.term) ?? [];
-    keywords.forEach((k) => keywordTerms.set(k.id, k.term));
+    keywords.forEach((k) => {
+      keywordTerms.set(k.id, k.term);
+      groupingNames.set(k.id, [...companyNames(k.term, k.aliases), k.ticker ?? ""].join(" "));
+    });
     const active = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length === 0);
     const unconfigured = COLLECTORS.filter((c) => enabled.has(c.key) && missingConfig(c, ctx.env).length > 0);
     log.info("run", `Run started: ${keywords.length} compan${keywords.length === 1 ? "y" : "ies"}${topics ? ` × ${topics.length} keyword(s)` : ""}, ${active.length} channel(s)`, {
@@ -205,12 +224,14 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
             let body: string;
             try {
               body = await downloadFeed(ctx, feed);
+              attempt("web");
             } catch (err) {
+              attempt("web", true);
               record("web", 0, `${feed.name}: ${errMessage(err)}`);
               log.warn("web", `Could not download "${feed.name}"`, { feed: feed.url, ...errorDetails(err) });
               return;
             }
-            for (const kw of keywords) await store_(kw, col, await matchFeed(feed, body, kw.term), `web:${feed.name}`);
+            for (const kw of keywords) await store_(kw, col, await matchFeed(feed, body, kw), `web:${feed.name}`);
           } });
         }
       } else {
@@ -220,8 +241,10 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
             checked.push({ keyword_id: kw.id, source: col.key });
             let items: Item[];
             try {
-              items = await col.search(ctx, kw.term, topicTerms);
+              items = await col.search(ctx, kw.term, topicTerms, companyNames(kw.term, kw.aliases));
+              attempt(col.key);
             } catch (err) {
+              attempt(col.key, true);
               record(col.key, 0, errMessage(err)); // one failing source must not stop the run
               log.warn(col.key, `Search failed for "${kw.term}": ${errMessage(err)}`, { keyword: kw.term, ...errorDetails(err) });
               return;
@@ -262,7 +285,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
 
     // Same news from several outlets becomes one story; then Claude sorts the stories that are new.
     if (newRows.length && store.groupingCandidates && store.applyStoryPlan) {
-      const placed = await safeGroupStories(store as StoryStore, newRows, keywordTerms, log);
+      const placed = await safeGroupStories(store as StoryStore, newRows, groupingNames, log);
       for (const r of newRows) if (r.id !== undefined && placed.has(r.id)) r.story_id = placed.get(r.id)!;
     }
     if (opts.classify && store.pendingStories && store.saveTriage && store.triageFailed) {

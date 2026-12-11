@@ -90,13 +90,66 @@ export function quoted(term: string): string {
   return t.includes(" ") && !t.startsWith('"') ? `"${t}"` : t;
 }
 
+const phrase = (t: string) => (t.includes(" ") ? `"${t.replace(/"/g, "")}"` : t);
+
 /**
- * Search query for a term that must appear with at least one of `anyOf`:  "Acme Corp" (merger OR "funding round").
+ * Search query for a company that must appear with at least one of `anyOf`:  "Acme Corp" (merger OR "funding round").
+ * `term` may be several names of the same company:  ("Acme Corp" OR ACME) (merger OR "funding round").
  * Used for channels whose search supports OR; `or` is the operator (YouTube uses "|").
  */
-export function anyQuery(term: string, anyOf: string[] = [], or = " OR "): string {
-  const alts = anyOf.map((t) => t.trim()).filter(Boolean).map((t) => (t.includes(" ") ? `"${t.replace(/"/g, "")}"` : t));
-  return alts.length ? `${quoted(term)} (${alts.join(or)})` : quoted(term);
+export function anyQuery(term: string | string[], anyOf: string[] = [], or = " OR "): string {
+  const names = (Array.isArray(term) ? term : [term]).map((t) => t.trim()).filter(Boolean);
+  const who = names.length > 1 ? `(${names.map(phrase).join(or)})` : quoted(names[0] ?? "");
+  const alts = anyOf.map((t) => t.trim()).filter(Boolean).map(phrase);
+  return alts.length ? `${who} (${alts.join(or)})` : who;
+}
+
+/** A company's names: its main name, then its aliases, without blanks or duplicates (ignoring case). */
+export function companyNames(term: string, aliases: string[] = []): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of [term, ...aliases]) {
+    const n = (raw ?? "").trim();
+    if (n.length < 2 || seen.has(n.toLowerCase())) continue;
+    seen.add(n.toLowerCase());
+    out.push(n);
+  }
+  return out;
+}
+
+/**
+ * Aliases typed as "BREIT, Blackstone Real Estate; BX": split on commas, semicolons or lines, trimmed, without
+ * the main name or duplicates; at most 10, each 2-100 characters.
+ */
+export function parseAliases(input: string, mainName = ""): string[] {
+  const main = mainName.trim().toLowerCase();
+  const parts = (input ?? "").split(/[,;\n]/).map((a) => a.trim()).filter((a) => a.length <= 100 && a.toLowerCase() !== main);
+  return companyNames("", parts).slice(0, 10);
+}
+
+const EXCHANGES = "NYSE American|NYSE|NASDAQ|Nasdaq|TSX-V|TSXV|TSX|AMEX|LSE|ASX|OTCQX|OTC|CSE|NEO";
+
+/**
+ * The ticker as markets write it: $BX, NYSE: BX, (NYSE:BX) or (BX). Case-sensitive and never bare, so the
+ * letters "bx" in ordinary text don't count.
+ */
+export function containsTicker(text: string, ticker: string): boolean {
+  const t = (ticker ?? "").trim().toUpperCase();
+  if (!t) return false;
+  const e = escapeRe(t);
+  return new RegExp(`(?:\\$${e}|(?:${EXCHANGES})\\s*:\\s*${e}|\\(${e}\\))(?![A-Za-z0-9.])`).test(text || "");
+}
+
+export interface CompanyRef {
+  term: string;
+  aliases?: string[];
+  ticker?: string;
+}
+
+/** The first of the company's names (or its ticker) found in the text, or null. */
+export function matchCompany(text: string, co: CompanyRef): string | null {
+  for (const n of companyNames(co.term, co.aliases)) if (containsTerm(text, n)) return n;
+  return co.ticker && containsTicker(text, co.ticker) ? co.ticker.trim().toUpperCase() : null;
 }
 
 /** The keywords (topics) a text contains, honouring each keyword's own exclusions. */

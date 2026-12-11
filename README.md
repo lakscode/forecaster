@@ -119,6 +119,15 @@ Use the single-tenant app and your tenant URL. Auto-approval trusts the email ad
 
 The app skips any channel that has no credentials and marks it *needs key* on the dashboard. After you add a secret with `supabase secrets set`, the next run uses it; you don't need to redeploy. LinkedIn, Facebook and Instagram have no public search API, so they are not included.
 
+**Channel health.** The **Channel health** card on the Sources tab shows how each channel has done over the last 7, 30 or 90 days:
+
+- **Last worked:** the last run in which at least one of its searches (or, for websites, feed downloads) succeeded.
+- **Failed searches:** how many failed out of how many were tried. Runs from before this release didn't count searches, so for those the card shows how many runs reported a problem.
+- **Latest problem:** the most recent error message. The Logs tab has the full details.
+- **Stories found** and **Mentions** in the period. A story reported by several outlets counts once.
+
+The health column reads *Working* below 10% failed, *Some errors* from 10%, and *Failing* from 50%. It reads *Off* if the channel is switched off, *Needs key* if a credential is missing, and *Not run yet* if no run has used it. If time ran out before every search, the card also says how many were postponed to the next run. The numbers come from each run's summary; nothing new is stored. Migration `20261211000002_activity_and_source_health.sql` adds `source_health()`.
+
 ## How a run works
 
 1. A run starts in one of two ways: a member clicks **Run now**, or the cron job calls the function and the interval set under Settings has passed.
@@ -194,6 +203,29 @@ For a period of 7, 30 or 90 days, each company shows:
 - With no active keywords, runs collect nothing.
 
 Migration `20261209000010_company_with_keywords.sql` adds this.
+
+**Other names and tickers.** A company can have up to 10 other names (`keywords.aliases`): a fund or brand it runs, a former name, or a short name, such as *BREIT* and *Blackstone Real Estate* for Blackstone. Add them in the **Other names** field when you add a company, or later with **Names** on its row. **Names** also edits the ticker and exclusions. The other names show under the company and work in the table's search box.
+
+- Google News, Bing News, GDELT, NewsAPI, Reddit, YouTube and X search for any of the names in one query: `(Blackstone OR BREIT OR "Blackstone Real Estate") (keyword OR keyword …)`. A company with other names costs no extra requests. GDELT leaves out names shorter than 3 characters, which it rejects.
+- Hacker News, Mastodon and Bluesky have no OR search, so they search the main name only.
+- Your own sites and feeds keep a story that uses any of the names. They also keep one that writes the ticker the way markets do: `$BX`, `NYSE: BX`, `(NYSE:BX)` or `(BX)`. Ticker matching is case-sensitive and never matches the bare letters, so "the bx line" doesn't count.
+- Story grouping ignores every name of the company when it compares headlines, so "BREIT sells…" and "Blackstone sells…" group together.
+- Claude is told the other names and the ticker, so a story about BREIT counts as a Blackstone deal.
+- In the Claude connector, `search_stories` and `story_stats` find a company by any of its names, and `list_companies` lists them as `also_known_as`.
+
+Short or common names bring in unrelated stories, so add exclusions for them or leave them out. New names are used from the next run. Migration `20261211000001_company_aliases.sql` adds this, and `collection_keywords()` returns each company's names and ticker.
+
+**Activity.** The watchlist's **Activity** column compares each company's stories in the last 7 days with its usual week, which is the average of the weeks before (up to 8 weeks, from when it was added and within the clearing period). A story reported by several outlets counts once, and stories Claude set aside as not deals don't count.
+
+| Level | When |
+|---|---|
+| ▲ Spike | at least 3 stories and about 2.5 times the usual week or more |
+| ▲ Above usual | at least 2 stories and about 1.5 times the usual week or more |
+| ▼ Quiet | no stories this week, though it usually has at least 1 |
+| New | less than 2 weeks of history, so there's no usual level yet |
+| Usual | anything else |
+
+Tick **Busier than usual** to show only spikes and above-usual companies. The CSV export has the same numbers. Email digests name the companies that are busier than usual (up to 5), and the Claude connector's `watchlist_overview` returns each company's `activity` and a `busier_than_usual` list. Migration `20261211000002_activity_and_source_health.sql` adds `company_activity()`.
 
 ## Schedule and clearing data
 

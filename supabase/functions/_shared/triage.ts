@@ -21,6 +21,9 @@ export const DEAL_LABELS: Record<string, string> = {
 export interface StoryForTriage {
   id: number;
   company: string;
+  /** Other names the company goes by, and its stock ticker. */
+  aliases?: string[];
+  ticker?: string;
   headlines: string[];
   snippet: string;
   matched: string[];
@@ -63,6 +66,9 @@ Many of these are noise: the company is mentioned in passing, or the story is ab
 is to separate the real deals from the noise so analysts read only what matters.
 
 For each story, decide:
+
+A company may be named by any of the names in also_known_as (another brand, a subsidiary or fund it runs, a short \
+name) or by its stock ticker; treat those as the same company.
 
 relevant: true only when the story reports a specific transaction or financing in which the named company is a \
 party: buying or selling a company, business, property or portfolio; merging; raising equity or debt; being \
@@ -122,6 +128,9 @@ export function triageRequest(stories: StoryForTriage[], model = TRIAGE_MODEL): 
   const payload = stories.map((s) => ({
     id: s.id,
     company: s.company,
+    ...(s.aliases?.length || s.ticker
+      ? { also_known_as: [...(s.aliases ?? []), ...(s.ticker ? [`ticker ${s.ticker}`] : [])] }
+      : {}),
     headlines: s.headlines.slice(0, 5).map((h) => clip(h, 300)),
     snippet: clip(s.snippet, 600),
     matched_keywords: s.matched,

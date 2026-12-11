@@ -100,6 +100,26 @@ export function summaryLines(listName: string, rows: MentionRow[], companies: Ma
   return lines;
 }
 
+/** A company's activity this week against its usual week (company_activity()). */
+export interface Activity {
+  term: string;
+  this_week: number;
+  usual_week: number;
+  level: string;
+}
+
+const about = (n: number) => (n < 1 ? "under 1" : `about ${Math.round(n)}`);
+
+/** "Busier than usual: Blackstone (6 stories this week, usually about 1)." or "" when no company stands out. */
+export function activityLine(activity: Activity[] = []): string {
+  const busy = activity.filter((a) => a.level === "spike" || a.level === "up")
+    .sort((a, b) => (b.this_week + 1) / (Number(b.usual_week) + 1) - (a.this_week + 1) / (Number(a.usual_week) + 1));
+  if (!busy.length) return "";
+  const shown = busy.slice(0, 5).map((a) =>
+    `${a.term} (${plural(a.this_week, "story", "stories")} this week, usually ${about(Number(a.usual_week))})`);
+  return `Busier than usual: ${shown.join("; ")}${busy.length > 5 ? `; and ${busy.length - 5} more` : ""}.`;
+}
+
 /** "Acquisition · announced · $2.1 billion · with Acme" for a story Claude sorted as a deal. */
 export function dealLine(story?: StoryInfo): string {
   if (!story?.relevant) return "";
@@ -117,11 +137,14 @@ export function buildDigest(opts: {
   companies: Map<number, string>;
   /** Story grouping and Claude's verdicts by story id; without it every row is its own story. */
   stories?: Map<number, StoryInfo>;
+  /** The list's companies' activity; those busier than usual are named in the summary. */
+  activity?: Activity[];
   appUrl?: string;
   when?: Date;
 }): Digest {
   const { listName, rows, companies, stories, appUrl } = opts;
-  const lines = summaryLines(listName, rows, companies, stories);
+  const busy = activityLine(opts.activity);
+  const lines = [...summaryLines(listName, rows, companies, stories), ...(busy ? [busy] : [])];
   const { shown, setAside } = digestEntries(rows, stories);
   const companyOf = (e: DigestEntry) => companies.get(e.lead.keyword_id) ?? "";
   const byCompany = tally(shown, (e) => [companyOf(e)]).map(([c]) => c);

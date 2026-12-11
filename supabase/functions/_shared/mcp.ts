@@ -10,7 +10,11 @@ export interface Watchlist {
   id: number; name: string; description: string; enabled: boolean; companies: number;
   schedule: string; recipients: number; last_email_at: string | null; is_default?: boolean;
 }
-export interface Company { id: number; term: string; category: string; ticker: string; region: string; enabled: boolean; lists: number[] }
+export interface Company {
+  id: number; term: string; category: string; ticker: string; region: string; enabled: boolean; lists: number[];
+  /** Other names the company goes by. */
+  aliases?: string[];
+}
 export interface MentionFilter {
   q?: string; watchlist_id?: number; keyword_id?: number; days?: number; sentiment?: string; source?: string; matched?: string;
   deals_only?: boolean; deal_type?: string;
@@ -29,6 +33,8 @@ export interface DataSource {
   companies(): Promise<Company[]>;
   keywords(): Promise<Array<{ term: string; enabled: boolean; exclude: string }>>;
   watchlistStats(watchlistId: number | null, days: number): Promise<Array<Record<string, unknown>>>;
+  /** Each company's stories this week against its usual week (company_activity()). Optional. */
+  activity?(watchlistId: number | null): Promise<Array<{ term: string; this_week: number; usual_week: number; score: number; level: string }>>;
   /** Newest first, as the dashboard lists them; total counts every match, not just the page returned. */
   mentions(f: MentionFilter, limit: number): Promise<{ stories: Story[]; total: number }>;
   /** The dashboard's figures (mention_stats) for the same filters. */
@@ -106,7 +112,8 @@ async function findCompany(ds: DataSource, ref: string | undefined): Promise<Com
   if (!ref) return null;
   const all = await ds.companies();
   const r = ref.toLowerCase();
-  const hit = all.find((c) => c.term.toLowerCase() === r || c.ticker.toLowerCase() === r);
+  const hit = all.find((c) => c.term.toLowerCase() === r || c.ticker.toLowerCase() === r)
+    ?? all.find((c) => (c.aliases ?? []).some((a) => a.toLowerCase() === r));
   if (hit) return hit;
   const partial = all.filter((c) => c.term.toLowerCase().includes(r));
   if (partial.length === 1) return partial[0];
@@ -136,7 +143,9 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
     name: "watchlist_overview",
     title: "Watchlist overview",
     description: "Per-company figures for a watchlist over a period: stories, change vs the previous period, " +
-      "positive/negative counts, top matched keywords, busiest channel and last story. Sorted by stories.",
+      "positive/negative counts, top matched keywords, busiest channel and last story. Sorted by stories. Each company " +
+      "also has activity: stories in the last 7 days against its usual week, with a level (spike, up, normal, quiet, " +
+      "new); busier_than_usual lists the companies at spike or up.",
     inputSchema: {
       type: "object",
       properties: {
@@ -157,7 +166,7 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
       type: "object",
       properties: {
         watchlist: listArg,
-        company: { type: "string", description: "Company name or ticker" },
+        company: { type: "string", description: "Company name, other name it goes by, or ticker" },
         keyword: { type: "string", description: "Only stories that matched this keyword, e.g. acquisition" },
         query: { type: "string", description: "Words to find in the headline, snippet, author or outlet" },
         days: daysArg(7),
@@ -241,14 +250,20 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
     case "watchlist_overview": {
       const choice = await chooseList(ds, str(args, "watchlist")), list = choice.list;
       const days = int(args, "days", 30, 1, 365), limit = int(args, "limit", 25, 1, 200);
-      const rows = await ds.watchlistStats(list?.id ?? null, days);
+      const [rows, activity] = await Promise.all([ds.watchlistStats(list?.id ?? null, days), ds.activity?.(list?.id ?? null) ?? []]);
+      const act = new Map(activity.map((a) => [a.term, {
+        this_week: a.this_week, usual_week: Number(a.usual_week), level: a.level,
+      }]));
+      const busy = activity.filter((a) => a.level === "spike" || a.level === "up");
       return {
         watchlist: list?.name ?? "All companies", ...defaultNote(choice), days, companies_total: rows.length,
+        ...(busy.length ? { busier_than_usual: busy.map((a) => ({ company: a.term, this_week: a.this_week, usual_week: Number(a.usual_week), level: a.level })) } : {}),
         stories_total: rows.reduce((a, r) => a + Number(r.mentions ?? 0), 0),
         companies: rows.slice(0, limit).map((r) => ({
           company: r.term, ticker: r.ticker, category: r.category, region: r.region, active: r.enabled,
           stories: r.mentions, previous_period: r.previous, positive: r.positive, negative: r.negative,
           top_keywords: r.keywords, busiest_channel: r.top_source, last_story_at: r.last_mention_at,
+          ...(act.has(String(r.term)) ? { activity: act.get(String(r.term)) } : {}),
         })),
       };
     }
@@ -302,7 +317,9 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       const all = await ds.companies();
       const companies = (list ? all.filter((c) => c.lists.includes(list.id)) : all)
         .sort((a, b) => a.term.localeCompare(b.term, "en", { sensitivity: "base", numeric: true }))
-        .map(({ term, category, ticker, region, enabled }) => ({ company: term, category, ticker, region, active: enabled }));
+        .map(({ term, aliases, category, ticker, region, enabled }) => ({
+          company: term, ...(aliases?.length ? { also_known_as: aliases } : {}), category, ticker, region, active: enabled,
+        }));
       return { watchlist: list?.name ?? "All companies", ...defaultNote(choice), count: companies.length, companies };
     }
     case "list_keywords":

@@ -16,7 +16,7 @@ import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2";
 import { checkRequesterEmail, readBearer, safeEqual } from "../_shared/auth.ts";
 import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
-import { buildDigest, digestEntries, emailConfig, sendMail, type StoryInfo } from "../_shared/email.ts";
+import { type Activity, buildDigest, digestEntries, emailConfig, sendMail, type StoryInfo } from "../_shared/email.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
 import { groupStories, type GroupItem } from "../_shared/stories.ts";
@@ -106,7 +106,7 @@ function supabaseStore(db: SupabaseClient): Store {
     async keywords(keywordId, watchlistId) {
       // Topics plus companies on active watchlists, or one keyword, or one list (see collection_keywords()).
       return must(await db.rpc("collection_keywords", { p_keyword_id: keywordId ?? null, p_watchlist_id: watchlistId ?? null })) as
-        Array<{ id: number; term: string; exclude: string }>;
+        Array<{ id: number; term: string; exclude: string; aliases?: string[]; ticker?: string }>;
     },
     async topics() {
       return must(await db.from("keywords").select("id, term, exclude").eq("kind", "topic").eq("enabled", true));
@@ -262,7 +262,9 @@ async function emailWatchlist(db: SupabaseClient, ctx: Ctx, log: Logger, runId: 
       status = `No new deal stories (Claude set aside ${setAside.length}): no email sent`;
       return;
     }
-    const digest = buildDigest({ listName: wl.name, rows, companies: await companyNames(db, rows), stories, appUrl: ctx.env.APP_URL });
+    const digest = buildDigest({
+      listName: wl.name, rows, companies: await companyNames(db, rows), stories, activity: await listActivity(db, watchlistId, log), appUrl: ctx.env.APP_URL,
+    });
     await sendMail(ctx, to, digest);
     status = `Sent to ${to.length} recipient${to.length === 1 ? "" : "s"}`;
     await db.from("watchlists").update({ last_email_at: new Date().toISOString() }).eq("id", watchlistId);
@@ -422,6 +424,23 @@ async function companyNames(db: SupabaseClient, rows: MentionRow[]): Promise<Map
   return new Map((kws ?? []).map((k) => [k.id, k.term]));
 }
 
+/** Every name of each company (term, aliases, ticker), for grouping headlines into stories. */
+async function groupingNames(db: SupabaseClient, rows: MentionRow[]): Promise<Map<number, string>> {
+  const { data, error } = await db.from("keywords").select("id, term, aliases, ticker").in("id", [...new Set(rows.map((r) => r.keyword_id)), 0]);
+  if (error) throw new Error(`Could not read company names: ${error.message}`);
+  return new Map((data ?? []).map((k) => [k.id, [k.term, ...(k.aliases ?? []), k.ticker ?? ""].join(" ")]));
+}
+
+/** The list's companies' activity this week against their usual week; [] if it can't be read (the email still goes). */
+async function listActivity(db: SupabaseClient, watchlistId: number, log: Logger): Promise<Activity[]> {
+  const { data, error } = await db.rpc("company_activity", { p_watchlist_id: watchlistId });
+  if (error) {
+    log.warn("email", "Could not read company activity; the digest leaves it out", { error: error.message });
+    return [];
+  }
+  return (data ?? []) as Activity[];
+}
+
 /** The stories these rows belong to, with Claude's verdicts, for the digest. */
 async function storyInfo(db: SupabaseClient, rows: MentionRow[]): Promise<Map<number, StoryInfo>> {
   const ids = [...new Set(rows.map((r) => r.story_id).filter((id): id is number => typeof id === "number"))];
@@ -488,7 +507,8 @@ async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, u
     try {
       const stories = await listStories(db, watchlistId as number, new Date(Date.now() - days * 86_400_000));
       const digest = buildDigest({
-        listName: wl.name, rows: stories, companies: await companyNames(db, stories), stories: await storyInfo(db, stories), appUrl: ctx.env.APP_URL,
+        listName: wl.name, rows: stories, companies: await companyNames(db, stories), stories: await storyInfo(db, stories),
+        activity: await listActivity(db, watchlistId as number, runLog), appUrl: ctx.env.APP_URL,
       });
       digest.subject = `${digest.subject} · last ${days === 1 ? "24 hours" : `${days} days`}`;
       await sendMail(ctx, [who.email], digest);
@@ -545,7 +565,7 @@ async function organize(db: SupabaseClient, log: Logger, body: Record<string, un
         fresh.push(...(data ?? []).map((m) => ({ id: m.id, keyword_id: m.keyword_id, title: m.title, published_at: m.ts }) as MentionRow));
         if ((data ?? []).length < 1000) break;
       }
-      if (fresh.length) await groupStories(store, fresh, await companyNames(db, fresh), log);
+      if (fresh.length) await groupStories(store, fresh, await groupingNames(db, fresh), log);
       else log.info("stories", "No ungrouped mentions in that period");
       if (classify) {
         // Nothing else runs in this call, so sorting may use the rest of the time limit.
@@ -599,7 +619,9 @@ async function sendListEmail(
     const why = setAside.length ? ` (Claude set aside ${setAside.length} as not about a deal)` : "";
     return json({ error: `No new deal stories for "${wl.name}" ${label}${why}, so nothing was sent.`, empty: true }, 409);
   }
-  const digest = buildDigest({ listName: wl.name, rows, companies: await companyNames(db, rows), stories, appUrl: ctx.env.APP_URL });
+  const digest = buildDigest({
+    listName: wl.name, rows, companies: await companyNames(db, rows), stories, activity: await listActivity(db, watchlistId as number, log), appUrl: ctx.env.APP_URL,
+  });
   if (test) digest.subject = `[Test] ${digest.subject}`;
   try {
     await sendMail(ctx, wl.email_to, digest);
