@@ -195,6 +195,13 @@ For a period of 7, 30 or 90 days, each company shows:
 
 **Mentions** opens the dashboard filtered to the company. A keyword chip opens that company's stories containing the keyword.
 
+**Dashboard filters.** Besides company, channel, sentiment and deal type, the dashboard filters by:
+
+- **Keyword** (*Any keyword*): only stories that contain that keyword, such as *acquisition* or *private equity*.
+- **Dates:** *From* and *To* show stories between two dates, inclusive, in your time zone. They replace the 24h / 7d / 30d / 90d buttons until you choose one of those or click **Clear dates**.
+
+The mention list is grouped by day, newest first. Click a day's heading to show only that day. The tiles, charts, CSV export and **Mark all read** use the same filters. Migration `20261211000003_mention_topic_and_date_filters.sql` adds them to `filtered_mentions()`. Until it is pushed, the list still filters, but the tiles and charts ignore the keyword and dates.
+
 **Companies are collected only with your keywords.** A story is stored only when it names a watchlist company *and* contains at least one active keyword from the Keywords tab (for example *acquisition* or *funding round*). General company news is not collected, and keywords are not searched on their own.
 - Google News, Bing News, GDELT, NewsAPI, Reddit, YouTube and X search for `"Company" (keyword OR keyword …)`.
 - Hacker News, Mastodon, Bluesky and your website feeds search for the company, and the app keeps only results containing a keyword.

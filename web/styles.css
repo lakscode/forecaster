@@ -130,9 +130,13 @@ input[type=checkbox] { padding: 0; }
 .mentions { list-style: none; margin: 0; padding: 0; }
 .mention { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 14px 4px; border-top: 1px solid var(--border); }
 .mention:first-child { border-top: 0; }
-.day-head { padding: 14px 4px 6px; font-size: 13px; font-weight: 600;
-  color: var(--text-secondary); border-bottom: 1px solid var(--border); }
-.day-head:first-child { padding-top: 0; }
+.day-head { margin: 18px 0 4px; padding: 8px 12px; font-size: 15px; font-weight: 700; color: var(--brand);
+  background: var(--grid); border-left: 4px solid var(--brand); border-radius: 6px; letter-spacing: .01em; }
+.day-head:first-child { margin-top: 0; }
+.day-pick { all: unset; cursor: pointer; }
+.day-pick:hover, .day-pick:focus-visible { text-decoration: underline; }
+.date-range { display: inline-flex; gap: 8px; align-items: center; font-size: 13px; color: var(--text-secondary); }
+.date-range label { display: inline-flex; gap: 4px; align-items: center; }
 .day-head + .mention { border-top: 0; }
 .mention.unread .m-title { font-weight: 600; }
 .m-title { color: var(--text-primary); text-decoration: none; font-size: 15px; }
@@ -182,7 +186,41 @@ dialog::backdrop { background: rgb(0 0 0 / .35); }
 dialog .tbl { margin-bottom: 14px; }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text-primary); color: var(--surface-1); padding: 10px 16px; border-radius: 8px; z-index: 30; }
 
+/* ---------- dashboard filter sidebar ---------- */
+.dash-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
+.dash-layout.fs-collapsed { grid-template-columns: 44px minmax(0, 1fr); }
+.filter-side { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--surface-1);
+  border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.fs-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+.fs-head h3 { margin: 0; flex: 1; display: flex; align-items: center; gap: 6px; }
+.fs-count { display: inline-block; min-width: 18px; padding: 0 6px; border-radius: 9px; background: var(--brand); color: var(--brand-ink);
+  font-size: 11px; font-weight: 700; line-height: 18px; text-align: center; }
+.fs-toggle { font-size: 16px; line-height: 1; padding: 2px 8px; }
+.fs-body { display: flex; flex-direction: column; gap: 14px; }
+.fs-group { display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--border); }
+.fs-group:first-child { padding-top: 0; border-top: 0; }
+.fs-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--text-secondary); }
+.fs-group select, .fs-group input[type=search], .fs-group .wl-filter { width: 100%; max-width: none; }
+.fs-group .seg { display: flex; width: 100%; }
+.fs-group .seg button { flex: 1; padding: 7px 0; }
+.fs-group .date-range { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.fs-group .date-range label { display: grid; grid-template-columns: 40px 1fr; align-items: center; }
+.fs-group .date-range .link { align-self: flex-start; }
+.fs-rail { display: none; }
+.fs-group .wl-filter { font-weight: 600; }
+main:has(#view-dashboard.active) { max-width: 1520px; }
+.fs-collapsed .filter-side { padding: 8px 4px; overflow: visible; }
+.fs-collapsed .fs-head, .fs-collapsed .fs-body { display: none; }
+.fs-collapsed .fs-rail { all: unset; display: flex; flex-direction: column; align-items: center; gap: 10px; width: 100%; cursor: pointer;
+  color: var(--brand); font-weight: 700; padding: 6px 0; }
+.fs-collapsed .fs-rail:focus-visible { outline: 2px solid var(--brand); border-radius: 6px; }
+.fs-rail-text { writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: .05em; }
+
 @media (max-width: 900px) {
+  .dash-layout, .dash-layout.fs-collapsed { grid-template-columns: 1fr; }
+  .filter-side { position: static; max-height: none; }
+  .fs-collapsed .fs-rail { flex-direction: row; justify-content: center; }
+  .fs-collapsed .fs-rail-text { writing-mode: horizontal-tb; transform: none; }
   .tiles { grid-template-columns: repeat(2, 1fr); }
   .charts { grid-template-columns: 1fr; }
   .topbar { flex-wrap: wrap; gap: 10px; }

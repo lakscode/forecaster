@@ -264,12 +264,25 @@ function filters() {
   if ($("#f-source").value) f.source = $("#f-source").value;
   if ($("#f-sentiment").value) f.sentiment = $("#f-sentiment").value;
   if ($("#f-q").value.trim()) f.q = $("#f-q").value.trim();
-  if (state.days) f.days = Number(state.days);
+  const { from, to } = dateRange();
+  if (from) f.from = from;
+  if (to) f.to = to;
+  if (!from && !to && state.days) f.days = Number(state.days);
+  if ($("#f-topic").value) f.topic = $("#f-topic").value;
   if ($("#f-unread").checked) f.unread = true;
   if ($("#f-starred").checked) f.starred = true;
   if ($("#f-deals").checked) f.deals_only = true;
   if ($("#f-deal").value) f.deal_type = $("#f-deal").value;
   return f;
+}
+/** The From/To date inputs as timestamps: local midnight of From, and local midnight after To (exclusive). */
+function dateRange() {
+  const at = (v, addDay) => {
+    if (!v) return "";
+    const [y, m, d] = v.split("-").map(Number);
+    return new Date(y, m - 1, d + (addDay ? 1 : 0)).toISOString();
+  };
+  return { from: at($("#f-from").value, false), to: at($("#f-to").value, true) };
 }
 const grouped = () => $("#f-grouped").checked && !$("#f-grouped").closest("label").hidden;
 
@@ -407,6 +420,7 @@ $$(".tab").forEach((b) => b.addEventListener("click", () => {
 // ------------------------------------------------------------------ dashboard
 async function refreshDashboard() {
   state.offset = 0;
+  updateFilterCount();
   const [stats] = await Promise.all([sb.rpc("mention_stats", { f: filters() }).then(must), loadMentions(false)]);
   state.stats = stats;
   renderStats(stats);
@@ -435,9 +449,11 @@ function fillDays(daily) {
   if (!daily.length) return [];
   const map = new Map(daily.map((d) => [d.day, d.n]));
   const end = new Date(); end.setUTCHours(0, 0, 0, 0);
-  const span = state.days ? Number(state.days) : null;
-  let start = new Date(`${daily[0].day}T00:00:00Z`);
+  const from = $("#f-from").value, to = $("#f-to").value;
+  const span = from || to ? null : state.days ? Number(state.days) : null;
+  let start = new Date(`${from || daily[0].day}T00:00:00Z`);
   if (span) { const s = new Date(end); s.setUTCDate(s.getUTCDate() - span + 1); start = s; }
+  if (to && new Date(`${to}T00:00:00Z`) < end) end.setTime(new Date(`${to}T00:00:00Z`).getTime());
   const out = [];
   for (let d = new Date(start); d <= end; d.setUTCDate(d.getUTCDate() + 1)) {
     const key = d.toISOString().slice(0, 10);
@@ -522,9 +538,16 @@ $$("[data-table]").forEach((b) => b.addEventListener("click", () => {
 // storiesReady turns false when the database doesn't have stories yet (migration 20261211000000 not pushed):
 // the list then falls back to plain mentions instead of failing.
 let storiesReady = true;
-const mentionQuery = (from, to) => sb.rpc(storiesReady && grouped() ? "story_mentions" : "filtered_mentions", { f: filters() }, { count: "exact" })
-  .select(storiesReady ? "*, keywords(term), stories(*)" : "*, keywords(term)")
-  .order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+const mentionQuery = (from, to) => {
+  const f = filters();
+  let q = sb.rpc(storiesReady && grouped() ? "story_mentions" : "filtered_mentions", { f }, { count: "exact" })
+    .select(storiesReady ? "*, keywords(term), stories(*)" : "*, keywords(term)");
+  // Also applied here so the list filters correctly even before migration 20261211000003 is pushed.
+  if (f.from) q = q.gte("ts", f.from);
+  if (f.to) q = q.lt("ts", f.to);
+  if (f.topic) q = q.contains("matched", [f.topic]);
+  return q.order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+};
 
 async function fetchMentions(from, to) {
   let res = await mentionQuery(from, to);
@@ -546,7 +569,8 @@ async function loadMentions(append) {
   // The list is newest first; a heading starts each new day (continuing across "Load more").
   const html = items.map((m) => {
     const day = dayKey(m.ts);
-    const head = day !== state.lastDay ? `<li class="day-head" role="presentation">${esc(dayLabel(m.ts))}</li>` : "";
+    const head = day !== state.lastDay
+      ? `<li class="day-head"><button type="button" class="day-pick" data-day="${esc(day)}" title="Show only this day">${esc(dayLabel(m.ts))}</button></li>` : "";
     state.lastDay = day;
     return head + mentionHtml(m);
   }).join("");
@@ -666,7 +690,24 @@ $("#mentions").addEventListener("click", guard(async (e) => {
 
 $("#more").addEventListener("click", guard(() => { state.offset += state.pageSize; return loadMentions(true); }, "load more mentions"));
 $("#mark-read").addEventListener("click", guard(async () => {
-  const n = must(await sb.rpc("mark_mentions_read", { f: filters() }));
+  const f = filters();
+  let n = 0;
+  if (f.from || f.to || f.topic) {
+    // Keyword and date filters: mark by id, so this stays exact even on a database without migration 20261211000003.
+    for (;;) {
+      let q = sb.rpc("filtered_mentions", { f: { ...f, unread: true } }).select("id");
+      if (f.from) q = q.gte("ts", f.from);
+      if (f.to) q = q.lt("ts", f.to);
+      if (f.topic) q = q.contains("matched", [f.topic]);
+      const ids = must(await q.limit(500)).map((r) => r.id);
+      if (!ids.length) break;
+      must(await sb.from("mentions").update({ is_read: true }).in("id", ids));
+      n += ids.length;
+      if (ids.length < 500) break;
+    }
+  } else {
+    n = must(await sb.rpc("mark_mentions_read", { f }));
+  }
   toast(`${n} marked as read`);
   await refreshDashboard();
 }, "mark mentions as read"));
@@ -698,25 +739,101 @@ $("#export").addEventListener("click", guard(async () => {
   }
 }, "export mentions"));
 
-["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred", "#f-deal", "#f-grouped", "#f-deals"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard, "filter mentions")));
+["#f-keyword", "#f-topic", "#f-source", "#f-sentiment", "#f-unread", "#f-starred", "#f-deal", "#f-grouped", "#f-deals"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard, "filter mentions")));
 let qTimer;
 $("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(guard(refreshDashboard, "search mentions"), 300); });
 $$("#f-days button").forEach((b) => b.addEventListener("click", () => {
-  $$("#f-days button").forEach((x) => x.classList.toggle("on", x === b));
   state.days = b.dataset.days;
+  setDates("", ""); // a quick range replaces any chosen dates
   guard(refreshDashboard, "change the time range")();
 }));
+
+/** Set the From/To inputs; with dates chosen the 24h...All buttons show as off. */
+function setDates(from, to) {
+  $("#f-from").value = from;
+  $("#f-to").value = to;
+  const any = Boolean(from || to);
+  $("#f-dates-clear").hidden = !any;
+  $$("#f-days button").forEach((x) => x.classList.toggle("on", !any && x.dataset.days === state.days));
+}
+["#f-from", "#f-to"].forEach((s) => $(s).addEventListener("change", guard(async () => {
+  const from = $("#f-from").value, to = $("#f-to").value;
+  if (from && to && from > to) setDates(to, from); // swapped by mistake
+  else setDates(from, to);
+  await refreshDashboard();
+}, "filter by date")));
+// ---- filter sidebar: collapse, count of filters in use, reset
+const FS_KEY = "forecaster.filtersCollapsed";
+function setFiltersCollapsed(collapsed) {
+  $("#dash-layout").classList.toggle("fs-collapsed", collapsed);
+  $("#fs-toggle").setAttribute("aria-expanded", String(!collapsed));
+  $("#fs-rail").setAttribute("aria-expanded", String(!collapsed));
+  localStorage.setItem(FS_KEY, collapsed ? "1" : "0");
+  // The daily chart sizes itself to its card; redraw it for the new width.
+  requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+}
+$("#fs-toggle").addEventListener("click", () => setFiltersCollapsed(true));
+$("#fs-rail").addEventListener("click", () => {
+  setFiltersCollapsed(false);
+  $("#f-q").focus();
+});
+setFiltersCollapsed(localStorage.getItem(FS_KEY) === "1");
+
+/** Filters set away from their defaults (the watchlist doesn't count: it has its own default). */
+function activeFilterCount() {
+  const changed = [
+    $("#f-q").value.trim(), $("#f-keyword").value, $("#f-topic").value, $("#f-source").value, $("#f-sentiment").value, $("#f-deal").value,
+    $("#f-from").value || $("#f-to").value || state.days !== "7",
+    $("#f-unread").checked, $("#f-starred").checked, !$("#f-grouped").checked, !$("#f-deals").checked,
+  ];
+  return changed.filter(Boolean).length;
+}
+function updateFilterCount() {
+  const n = activeFilterCount();
+  for (const id of ["#fs-count", "#fs-rail-count"]) {
+    $(id).hidden = !n;
+    $(id).textContent = String(n);
+    $(id).title = `${n} filter${n === 1 ? "" : "s"} in use`;
+  }
+  $("#fs-reset").hidden = !n;
+}
+$("#fs-reset").addEventListener("click", guard(async () => {
+  for (const id of ["#f-q", "#f-keyword", "#f-topic", "#f-source", "#f-sentiment", "#f-deal"]) $(id).value = "";
+  $("#f-unread").checked = false;
+  $("#f-starred").checked = false;
+  $("#f-grouped").checked = true;
+  $("#f-deals").checked = true;
+  state.days = "7";
+  setDates("", "");
+  await refreshDashboard();
+}, "reset the filters"));
+
+$("#f-dates-clear").addEventListener("click", guard(async () => {
+  setDates("", "");
+  await refreshDashboard();
+}, "clear the dates"));
+// Clicking a day heading in the list shows just that day.
+const showDay = guard(async (e) => {
+  const day = e.target.closest(".day-pick").dataset.day;
+  setDates(day, day);
+  await refreshDashboard();
+  $("#mentions").scrollIntoView({ behavior: "smooth", block: "start" });
+}, "show that day");
+$("#mentions").addEventListener("click", (e) => { if (e.target.closest(".day-pick")) showDay(e); });
 window.addEventListener("resize", () => state.stats && renderDaily(state.stats.daily));
 
 function fillFilterOptions() {
-  const kwSel = $("#f-keyword"), srcSel = $("#f-source");
-  const kv = kwSel.value, sv = srcSel.value;
+  const kwSel = $("#f-keyword"), srcSel = $("#f-source"), topicSel = $("#f-topic");
+  const kv = kwSel.value, sv = srcSel.value, tv = topicSel.value;
+  topicSel.innerHTML = `<option value="">Any keyword</option>` + state.keywords.filter((k) => (k.kind ?? "topic") === "topic")
+    .sort((a, b) => byName(a.term, b.term)).map((k) => `<option value="${esc(k.term)}">${esc(k.term)}</option>`).join("");
+  topicSel.value = tv;
   const l = currentList();
   const opts = (kind) => state.keywords.filter((k) => (k.kind ?? "topic") === kind && (!l || l.ids.has(k.id)))
     .sort((a, b) => byName(a.term, b.term))
     .map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
   const topics = l ? "" : opts("topic"), companies = opts("company");
-  kwSel.innerHTML = `<option value="">All keywords &amp; companies</option>`
+  kwSel.innerHTML = `<option value="">All companies</option>`
     + (topics ? `<optgroup label="Topics">${topics}</optgroup>` : "")
     + (companies ? `<optgroup label="Watchlist companies">${companies}</optgroup>` : "");
   srcSel.innerHTML = `<option value="">All sources</option>` + state.sources.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`).join("");
@@ -952,11 +1069,14 @@ function renderWatchlist() {
 }
 
 /** Open the dashboard filtered to a company (or searching for its name), over the watchlist's period. */
-function openDashboard({ keywordId = "", q = "" }) {
+function openDashboard({ keywordId = "", topic = "" }) {
   $("#f-keyword").value = String(keywordId);
-  $("#f-q").value = q;
+  // Prefer the keyword filter (exact keyword matches); fall back to a text search for a keyword not in the list.
+  const hasTopic = [...$("#f-topic").options].some((o) => o.value === topic);
+  $("#f-topic").value = hasTopic ? topic : "";
+  $("#f-q").value = hasTopic ? "" : topic;
   state.days = String(watch.days);
-  $$("#f-days button").forEach((x) => x.classList.toggle("on", x.dataset.days === state.days));
+  setDates("", "");
   $$(".tab").find((t) => t.dataset.view === "dashboard").click();
 }
 
@@ -983,7 +1103,7 @@ $("#w-list").addEventListener("click", guard(async (e) => {
   const row = watch.rows.find((r) => String(r.id) === tr?.dataset.id);
   if (!row) return;
   if (e.target.classList.contains("w-view")) openDashboard({ keywordId: row.id });
-  else if (e.target.classList.contains("w-kw")) openDashboard({ keywordId: row.id, q: e.target.dataset.term });
+  else if (e.target.classList.contains("w-kw")) openDashboard({ keywordId: row.id, topic: e.target.dataset.term });
   else if (e.target.classList.contains("w-run")) await startRun(row.id);
   else if (e.target.classList.contains("w-names")) await editNames(row);
   else if (e.target.classList.contains("w-del")) {
