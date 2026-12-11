@@ -52,7 +52,25 @@ function secretKey(): string {
 
 const CRON_SECRET = Deno.env.get("CRON_SECRET") ?? "";
 const BUDGET_MS = Number(Deno.env.get("RUN_BUDGET_SECONDS") ?? "120") * 1000;
-const TRIAGE_BUDGET_MS = Number(Deno.env.get("TRIAGE_BUDGET_SECONDS") ?? "60") * 1000;
+const TRIAGE_BUDGET_MS = Number(Deno.env.get("TRIAGE_BUDGET_SECONDS") ?? "45") * 1000;
+// The platform stops a function after this long (150 s on Supabase's free plan, 400 s on paid plans).
+const TIME_LIMIT_MS = Number(Deno.env.get("FUNCTION_TIME_LIMIT_SECONDS") ?? "150") * 1000;
+// Kept free at the end of a run for emailing the digest and saving the result.
+const RESERVE_MS = 25_000;
+
+/**
+ * Split one function invocation's time: searches, then Claude sorting, then email, all before the platform's
+ * limit. With sorting on, searches get less time (rotation covers the rest on later runs).
+ */
+function runBudgets(startedAt: number, ai: boolean) {
+  const usable = Math.max(30_000, TIME_LIMIT_MS - RESERVE_MS - (Date.now() - startedAt));
+  const triage = ai ? Math.min(TRIAGE_BUDGET_MS, Math.floor(usable / 2)) : 0;
+  return {
+    budgetMs: Math.min(BUDGET_MS, usable - triage),
+    triageBudgetMs: triage,
+    triageDeadline: Date.now() + usable,
+  };
+}
 const TRIAGE_MAX_STORIES = Number(Deno.env.get("TRIAGE_MAX_STORIES") ?? "120");
 
 /**
@@ -62,9 +80,11 @@ const TRIAGE_MAX_STORIES = Number(Deno.env.get("TRIAGE_MAX_STORIES") ?? "120");
 function claudeClassifier(): Classify | undefined {
   const apiKey = Deno.env.get("ANTHROPIC_API_KEY");
   if (!apiKey) return undefined;
-  const client = new Anthropic({ apiKey, maxRetries: 1, timeout: 90_000 });
+  // No SDK retries: a failed batch is retried on a later run, and a retry could overrun the function's time limit.
+  const client = new Anthropic({ apiKey, maxRetries: 0 });
   // triageRequest() builds the Messages API body (beta endpoint, for the server-side fallback), sent as is.
-  return async (request) => (await client.beta.messages.create(request as never)) as unknown as ClaudeReply;
+  return async (request, { timeoutMs }) =>
+    (await client.beta.messages.create(request as never, { timeout: timeoutMs })) as unknown as ClaudeReply;
 }
 
 const CORS = {
@@ -273,6 +293,7 @@ function logSink(db: SupabaseClient) {
 }
 
 async function handle(req: Request): Promise<Response> {
+  const startedAt = Date.now();
   const body = await req.json().catch(() => ({}));
   const db = createClient(SUPABASE_URL, secretKey(), { auth: { persistSession: false, autoRefreshToken: false } });
   const log = new Logger(null, logSink(db));
@@ -367,9 +388,10 @@ async function handle(req: Request): Promise<Response> {
     keyword_id: keywordId, watchlist_id: watchlistId,
   });
   EdgeRuntime.waitUntil((async () => {
+    const classify = claudeClassifier();
     const result = await runCollection(supabaseStore(db), ctx, {
-      runId: run.id, keywordId, watchlistId, budgetMs: BUDGET_MS, log,
-      classify: claudeClassifier(), triageBudgetMs: TRIAGE_BUDGET_MS, triageMaxStories: TRIAGE_MAX_STORIES,
+      runId: run.id, keywordId, watchlistId, log, classify, triageMaxStories: TRIAGE_MAX_STORIES,
+      ...runBudgets(startedAt, Boolean(classify)),
     });
     if (watchlistId && !keywordId) await emailWatchlist(db, ctx, log.withRun(run.id), run.id, watchlistId, result.rows);
   })());
@@ -419,6 +441,7 @@ async function storyInfo(db: SupabaseClient, rows: MentionRow[]): Promise<Map<nu
  * domain from Settings. Runs the list, then emails the requester the list's stories from the last `days`.
  */
 async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, unknown>): Promise<Response> {
+  const startedAt = Date.now();
   const via = body.via === "github" ? "the @claude GitHub Action" : "the Claude connector";
   const { data: settings } = await db.from("app_settings").select("allowed_email_domain").eq("id", 1).maybeSingle();
   const who = checkRequesterEmail(String(body.requester ?? ""), settings?.allowed_email_domain);
@@ -452,9 +475,10 @@ async function claudeRun(db: SupabaseClient, log: Logger, body: Record<string, u
   EdgeRuntime.waitUntil((async () => {
     let rows: MentionRow[] = [];
     try {
+      const classify = claudeClassifier();
       rows = (await runCollection(supabaseStore(db), ctx, {
-        runId: run.id, keywordId: null, watchlistId: watchlistId as number, budgetMs: BUDGET_MS, log,
-        classify: claudeClassifier(), triageBudgetMs: TRIAGE_BUDGET_MS, triageMaxStories: TRIAGE_MAX_STORIES,
+        runId: run.id, keywordId: null, watchlistId: watchlistId as number, log, classify, triageMaxStories: TRIAGE_MAX_STORIES,
+        ...runBudgets(startedAt, Boolean(classify)),
       })).rows;
     } catch (err) {
       runLog.error("run", "Run requested through Claude failed; emailing the stories collected so far", errorDetails(err));
@@ -503,6 +527,7 @@ async function aiStatus(db: SupabaseClient): Promise<Response> {
  * failed), then sort pending stories with Claude. Runs in the background; progress goes to the Logs tab.
  */
 async function organize(db: SupabaseClient, log: Logger, body: Record<string, unknown>, userEmail?: string): Promise<Response> {
+  const startedAt = Date.now();
   const days = Math.min(30, Math.max(1, Math.round(Number(body.days ?? 7)) || 7));
   const { data: running } = await db.from("runs").select("id").eq("status", "running").limit(1);
   if (running?.length) return json({ error: "A collection run is in progress; it sorts its own stories. Try again when it finishes." }, 409);
@@ -523,7 +548,9 @@ async function organize(db: SupabaseClient, log: Logger, body: Record<string, un
       if (fresh.length) await groupStories(store, fresh, await companyNames(db, fresh), log);
       else log.info("stories", "No ungrouped mentions in that period");
       if (classify) {
-        await triageStories(store as Required<Store>, classify, { budgetMs: TRIAGE_BUDGET_MS * 2, maxStories: TRIAGE_MAX_STORIES * 2, log });
+        // Nothing else runs in this call, so sorting may use the rest of the time limit.
+        const budgetMs = startedAt + TIME_LIMIT_MS - RESERVE_MS - Date.now();
+        await triageStories(store as Required<Store>, classify, { budgetMs, maxStories: TRIAGE_MAX_STORIES * 2, log });
       } else {
         log.info("ai", "AI sorting is off: set the ANTHROPIC_API_KEY function secret to have Claude sort stories");
       }

@@ -43,7 +43,11 @@ export interface ClaudeReply {
   stop_reason: string | null;
   content: Array<{ type: string; text?: string }>;
 }
-export type Classify = (request: Record<string, unknown>) => Promise<ClaudeReply>;
+/** Send one request; timeoutMs is how long it may take before the caller's time budget runs out. */
+export type Classify = (request: Record<string, unknown>, opts: { timeoutMs: number }) => Promise<ClaudeReply>;
+
+/** Don't start a batch with less time left than this: the answer would arrive after the deadline. */
+const MIN_BATCH_MS = 15_000;
 
 export interface TriageStore {
   /** Pending stories, newest first. */
@@ -206,7 +210,7 @@ export async function triageStories(store: TriageStore, classify: Classify, opts
   const runBatch = async (batch: StoryForTriage[]) => {
     const ids = batch.map((s) => s.id);
     try {
-      const reply = await classify(triageRequest(batch, opts.model));
+      const reply = await classify(triageRequest(batch, opts.model), { timeoutMs: Math.max(1_000, deadline - Date.now()) });
       const { results, error } = parseTriage(reply, batch);
       if (results.length) {
         await store.saveTriage(results, reply.model ?? opts.model ?? TRIAGE_MODEL);
@@ -236,7 +240,7 @@ export async function triageStories(store: TriageStore, classify: Classify, opts
   let next = 0;
   const worker = async () => {
     while (next < batches.length) {
-      if (Date.now() > deadline) return;
+      if (deadline - Date.now() < MIN_BATCH_MS) return;
       await runBatch(batches[next++]);
     }
   };

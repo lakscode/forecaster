@@ -281,3 +281,23 @@ test("runCollection groups new mentions into stories and has Claude sort them", 
   assert.deepEqual(result.rows.map((r) => r.story_id), [100, 100, 101], "rows carry their story for the digest");
   assert.deepEqual(verdicts.map((v) => v.id), [100, 101]);
 });
+
+test("runCollection skips Claude sorting when the function's time limit leaves no room", async () => {
+  let asked = 0;
+  const store: Store = {
+    keywords: async () => [{ id: 1, term: "Blackstone", exclude: "" }],
+    enabledSources: async () => new Set(),
+    feeds: async () => [],
+    insertMentions: async () => [],
+    settings: async () => ({ retention_days: 0, webhook_url: "" }),
+    purgeOlderThan: async () => {},
+    finishRun: async () => {},
+    pendingStories: async () => [story(1)],
+    saveTriage: async () => {},
+    triageFailed: async () => {},
+  };
+  const ctx: Ctx = { env: {}, userAgent: "test", fetch: (async () => new Response("")) as typeof fetch };
+  const r = await runCollection(store, ctx, { runId: 1, classify: async () => (asked++, reply([])), triageDeadline: Date.now() + 5_000 });
+  assert.equal(r.status, "ok");
+  assert.equal(asked, 0);
+});

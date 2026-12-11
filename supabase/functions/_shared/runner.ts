@@ -115,6 +115,9 @@ async function pool(tasks: Array<() => Promise<void>>, limit: number, deadline: 
   await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
 }
 
+/** Below this, a Claude request would likely be cut off by the function's time limit. */
+export const MIN_TRIAGE_MS = 15_000;
+
 export interface RunOptions {
   runId: number;
   keywordId?: number | null;
@@ -125,6 +128,8 @@ export interface RunOptions {
   /** Sends a request to Claude; when set (and the store supports it), new stories are sorted after collecting. */
   classify?: Classify;
   triageBudgetMs?: number;
+  /** Epoch ms by which sorting must be over, so the whole run fits the function's time limit. */
+  triageDeadline?: number;
   triageMaxStories?: number;
 }
 
@@ -261,10 +266,15 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
       for (const r of newRows) if (r.id !== undefined && placed.has(r.id)) r.story_id = placed.get(r.id)!;
     }
     if (opts.classify && store.pendingStories && store.saveTriage && store.triageFailed) {
+      // Save the collection's logs first: if the function is stopped while Claude sorts, they are not lost.
+      await log.flush();
+      const budgetMs = Math.min(opts.triageBudgetMs ?? 60_000, (opts.triageDeadline ?? Infinity) - Date.now());
       try {
-        await triageStories(store as TriageStore, opts.classify, {
-          budgetMs: opts.triageBudgetMs, maxStories: opts.triageMaxStories, log,
-        });
+        if (budgetMs < MIN_TRIAGE_MS) {
+          log.info("ai", "No time left in this run for Claude to sort stories; they are sorted on the next run", { budget_ms: budgetMs });
+        } else {
+          await triageStories(store as TriageStore, opts.classify, { budgetMs, maxStories: opts.triageMaxStories, log });
+        }
       } catch (err) {
         log.warn("ai", `Could not sort stories with Claude: ${errMessage(err)}`, errorDetails(err));
       }
