@@ -542,10 +542,34 @@ async function fetchMentions(from, to) {
 async function loadMentions(append) {
   const { data: items, count } = await fetchMentions(state.offset, state.offset + state.pageSize - 1);
   const list = $("#mentions");
-  const html = items.map(mentionHtml).join("");
+  if (!append) state.lastDay = null;
+  // The list is newest first; a heading starts each new day (continuing across "Load more").
+  const html = items.map((m) => {
+    const day = dayKey(m.ts);
+    const head = day !== state.lastDay ? `<li class="day-head" role="presentation">${esc(dayLabel(m.ts))}</li>` : "";
+    state.lastDay = day;
+    return head + mentionHtml(m);
+  }).join("");
   list.innerHTML = append ? list.innerHTML + html : (html || `<li class="empty">No mentions match these filters.</li>`);
   $("#m-count").textContent = `(${fmt.format(count ?? 0)}${storiesReady && grouped() ? ` stor${count === 1 ? "y" : "ies"}` : ""})`;
   $("#more").hidden = state.offset + items.length >= (count ?? 0);
+}
+
+/** Local calendar day of a timestamp, e.g. "2026-12-11"; "" when it has none. */
+function dayKey(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+/** "Today", "Yesterday", "Tuesday, 9 December", or with the year when it isn't this year. */
+function dayLabel(iso) {
+  if (!iso) return "No date";
+  const key = dayKey(iso), now = new Date();
+  if (key === dayKey(now.toISOString())) return "Today";
+  if (key === dayKey(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).toISOString())) return "Yesterday";
+  const d = new Date(iso);
+  return d.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long",
+    ...(d.getFullYear() === now.getFullYear() ? {} : { year: "numeric" }) });
 }
 
 function mentionHtml(m) {

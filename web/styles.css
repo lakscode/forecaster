@@ -130,6 +130,10 @@ input[type=checkbox] { padding: 0; }
 .mentions { list-style: none; margin: 0; padding: 0; }
 .mention { display: grid; grid-template-columns: 1fr auto; gap: 12px; padding: 14px 4px; border-top: 1px solid var(--border); }
 .mention:first-child { border-top: 0; }
+.day-head { padding: 14px 4px 6px; font-size: 13px; font-weight: 600;
+  color: var(--text-secondary); border-bottom: 1px solid var(--border); }
+.day-head:first-child { padding-top: 0; }
+.day-head + .mention { border-top: 0; }
 .mention.unread .m-title { font-weight: 600; }
 .m-title { color: var(--text-primary); text-decoration: none; font-size: 15px; }
 .m-title:hover { text-decoration: underline; }
