@@ -5,6 +5,8 @@ import {
   BY_KEY, COLLECTORS, downloadFeed, type Collector, type Ctx, type Feed, type Item, matchFeed, missingConfig,
 } from "./collectors.ts";
 import { errorDetails, Logger } from "./log.ts";
+import { safeGroupStories, type StoryStore } from "./stories.ts";
+import { type Classify, triageStories, type TriageStore } from "./triage.ts";
 import { containsTerm, isExcluded, matchTopics, parseExcludes, sentiment } from "./text.ts";
 
 export interface Keyword {
@@ -19,6 +21,8 @@ export interface Settings {
 }
 
 export interface MentionRow {
+  /** Set once stored. */
+  id?: number;
   keyword_id: number;
   source: string;
   source_name: string;
@@ -32,9 +36,12 @@ export interface MentionRow {
   dedupe_key: string;
   /** The topic keywords the result contains. */
   matched?: string[];
+  /** The story it was grouped into (stories.ts). */
+  story_id?: number | null;
 }
 
-export interface Store {
+/** Story grouping and AI triage are optional: a store without them stores mentions only. */
+export interface Store extends Partial<StoryStore>, Partial<TriageStore> {
   /** Enabled keywords: all of them, one keyword, or the companies on one watchlist. */
   keywords(keywordId?: number | null, watchlistId?: number | null): Promise<Keyword[]>;
   enabledSources(): Promise<Set<string>>;
@@ -115,6 +122,10 @@ export interface RunOptions {
   budgetMs?: number;
   concurrency?: number;
   log?: Logger;
+  /** Sends a request to Claude; when set (and the store supports it), new stories are sorted after collecting. */
+  classify?: Classify;
+  triageBudgetMs?: number;
+  triageMaxStories?: number;
 }
 
 export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
@@ -241,6 +252,21 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
         await store.markChecked(checked);
       } catch (err) {
         log.warn("run", "Could not save search rotation", errorDetails(err));
+      }
+    }
+
+    // Same news from several outlets becomes one story; then Claude sorts the stories that are new.
+    if (newRows.length && store.groupingCandidates && store.applyStoryPlan) {
+      const placed = await safeGroupStories(store as StoryStore, newRows, keywordTerms, log);
+      for (const r of newRows) if (r.id !== undefined && placed.has(r.id)) r.story_id = placed.get(r.id)!;
+    }
+    if (opts.classify && store.pendingStories && store.saveTriage && store.triageFailed) {
+      try {
+        await triageStories(store as TriageStore, opts.classify, {
+          budgetMs: opts.triageBudgetMs, maxStories: opts.triageMaxStories, log,
+        });
+      } catch (err) {
+        log.warn("ai", `Could not sort stories with Claude: ${errMessage(err)}`, errorDetails(err));
       }
     }
 

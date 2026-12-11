@@ -112,9 +112,45 @@ The app skips any channel that has no credentials and marks it *needs key* on th
 2. The function records a `runs` row. A partial unique index allows only one run at a time. It then returns straight away and carries on in the background (`EdgeRuntime.waitUntil`).
 3. Every enabled channel is searched for every enabled keyword, six requests at a time. Custom feeds are downloaded once and matched against all keywords.
 4. Each result goes through four steps: exclude terms are applied, a sentiment score is added, the result is upserted with `ON CONFLICT DO NOTHING` on `(keyword_id, dedupe_key)`, and new rows are counted.
-5. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
+5. New mentions are grouped into stories, and Claude sorts the new stories (see [Stories and AI sorting](#stories-and-ai-sorting)).
+6. The function deletes old mentions according to the retention setting (starred mentions are kept). If a webhook is configured, it posts a summary of the new mentions to Slack or Teams.
 
 Edge Functions have a time limit, so the function stops starting new searches after `RUN_BUDGET_SECONDS` (default 120). Runs rotate: the `checks` table records when each keyword was last searched on each channel, and every run starts with the searches checked longest ago. Searches that don't fit are *deferred* (shown in the run history, not counted as errors) and go first in the next run. A long watchlist is therefore fully covered over a few scheduled runs. If a run is left marked as running for more than 15 minutes, it is marked *interrupted*.
+
+## Stories and AI sorting
+
+**Grouping.** The same news usually arrives from many outlets. After each run, every new mention is grouped into a *story* for its company (`stories` table, `mentions.story_id`). Two items are the same story when their headlines share most of their significant words and they were published within 3 days of each other. The comparison ignores the company's own name, filler words and the outlet name, and it reduces word forms to a common stem, so "acquires" and "acquisition" match. Grouping never crosses companies. The logic is in `supabase/functions/_shared/stories.ts`.
+
+The dashboard shows each story once (**Group same story**), with an **Also reported…** link that lists the other outlets. Read/unread applies to the whole story. Email digests list each story once, followed by "Also reported by".
+
+**AI sorting.** When the `ANTHROPIC_API_KEY` function secret is set, Claude (model `claude-opus-5-5`, low effort) reads each new story's headlines and snippet, then records:
+
+- whether it is really about a deal involving the company
+- the kind of deal: acquisition, merger, funding round, sale, IPO, joint venture, debt financing, property deal or other
+- the stage: rumoured, announced, completed or cancelled
+- the amount, as the story states it
+- the other party
+- a one-sentence summary
+
+Stories go to Claude in batches of 12. If Claude declines a batch, the API re-runs it on the fallback model Anthropic recommends (server-side fallback). The prompt and response schema are in `supabase/functions/_shared/triage.ts`.
+
+- **Dashboard.** **Hide non-deals** (on by default) hides stories Claude sorted as not about a deal. Stories it hasn't sorted yet stay visible. Filter by deal type, and see the figures on the **Stories** tile.
+- **Email digests.** Stories set aside as not about a deal are left out of digests, which end with a count of what was set aside. If every story was set aside, no email is sent. The run history then says "No new deal stories".
+- **Claude connector.** `search_stories` returns one row per story with `deal`, `ai_summary` and `outlets_reporting`, and accepts `deals_only` and `deal_type`. `story_stats` adds deal counts.
+
+Sorting runs after the searches and has its own time budget (`TRIAGE_BUDGET_SECONDS`, default 60). Each run sorts up to `TRIAGE_MAX_STORIES` stories (default 120). Stories that don't fit, or whose batch failed, are sorted on a later run. A story whose batch fails 3 times is marked *failed* and stays visible. Without an API key, stories are still grouped but not sorted.
+
+Mentions collected before this feature have no story. **Settings > AI sorting > Sort the last 7 days now** groups them, then sorts every story that is still waiting. This button also tells you whether sorting is on and how many stories are waiting.
+
+To turn sorting on:
+
+1. Create an API key in the [Claude Console](https://platform.claude.com/).
+2. Add `ANTHROPIC_API_KEY=sk-ant-…` to `supabase/functions/.env`.
+3. Run `npm run secrets:set`.
+
+To turn it off, unset the secret with `supabase secrets unset ANTHROPIC_API_KEY`.
+
+**Cost.** Each batch of 12 stories is one request of roughly 3,000 input tokens and 1,500 output tokens, about $0.045 at Claude Opus 5.5 prices ($4 per million input tokens, $20 per million output tokens). A run with 100 new stories costs about $0.40.
 
 ## Watchlist
 

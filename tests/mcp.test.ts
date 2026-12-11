@@ -95,6 +95,17 @@ test("search_stories resolves watchlist and company names and passes filters", a
   assert.match(r.result.content[0].text, /Welltower to acquire portfolio/);
 });
 
+test("search_stories passes the deal filters Claude's sorting adds", async () => {
+  const { ds, asked } = fakeData();
+  const r = await call(ds, "search_stories", { watchlist: "all", deals_only: true, deal_type: "property_deal" });
+  assert.equal(r.result.isError, false);
+  assert.equal(asked[0].f.deals_only, true);
+  assert.equal(asked[0].f.deal_type, "property_deal");
+  const bad = await call(ds, "search_stories", { watchlist: "all", deal_type: "spaceship" });
+  assert.equal(bad.result.isError, true);
+  assert.match(bad.result.content[0].text, /deal_type must be one of acquisition/);
+});
+
 test("tool mistakes come back as tool errors Claude can read, not protocol errors", async () => {
   const { ds } = fakeData();
   const r = await call(ds, "search_stories", { watchlist: "Europe" });

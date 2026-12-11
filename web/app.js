@@ -267,8 +267,20 @@ function filters() {
   if (state.days) f.days = Number(state.days);
   if ($("#f-unread").checked) f.unread = true;
   if ($("#f-starred").checked) f.starred = true;
+  if ($("#f-deals").checked) f.deals_only = true;
+  if ($("#f-deal").value) f.deal_type = $("#f-deal").value;
   return f;
 }
+const grouped = () => $("#f-grouped").checked;
+
+// Kinds of deal Claude sorts stories into (DEAL_LABELS in supabase/functions/_shared/triage.ts).
+const DEAL_LABELS = {
+  acquisition: "Acquisition", merger: "Merger", funding: "Funding round", divestiture: "Sale / divestiture", ipo: "IPO / listing",
+  joint_venture: "Joint venture", debt_financing: "Debt financing", property_deal: "Property deal", other: "Other deal", none: "Not a deal",
+};
+/** "Acquisition · announced · $2.1 billion · with Acme" for a story Claude sorted as a deal. */
+const dealLine = (st) => !st?.relevant ? "" : [DEAL_LABELS[st.deal_type] ?? "Other deal",
+  st.stage && st.stage !== "unknown" ? st.stage : "", st.amount, st.counterparty ? `with ${st.counterparty}` : ""].filter(Boolean).join(" · ");
 
 // ------------------------------------------------------------------ auth
 function show(screen) {
@@ -401,6 +413,10 @@ async function refreshDashboard() {
 }
 
 function renderStats(s) {
+  $("#t-stories").textContent = fmt.format(s.stories ?? s.total);
+  $("#t-stories-sub").textContent = s.deals || s.not_deals
+    ? `${fmt.format(s.deals)} deal${s.deals === 1 ? "" : "s"}${s.not_deals && !$("#f-deals").checked ? ` · ${fmt.format(s.not_deals)} not deals` : ""}${s.unsorted ? ` · ${fmt.format(s.unsorted)} not sorted yet` : ""}`
+    : s.unsorted ? `${fmt.format(s.unsorted)} not sorted yet` : "";
   $("#t-total").textContent = fmt.format(s.total);
   $("#t-unread").textContent = fmt.format(s.unread);
   const sent = Object.fromEntries(s.by_sentiment.map((r) => [r.label, r.n]));
@@ -502,22 +518,27 @@ $$("[data-table]").forEach((b) => b.addEventListener("click", () => {
   $("#table-dialog").showModal();
 }));
 
-const mentionQuery = (from, to) => sb.rpc("filtered_mentions", { f: filters() }, { count: "exact" })
-  .select("*, keywords(term)").order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+// Grouped: one row per story (its first report), with the story's outlet count and Claude's verdict.
+const mentionQuery = (from, to, group = grouped()) => sb.rpc(group ? "story_mentions" : "filtered_mentions", { f: filters() }, { count: "exact" })
+  .select("*, keywords(term), stories(*)").order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
 
 async function loadMentions(append) {
   const { data: items, count } = must(await mentionQuery(state.offset, state.offset + state.pageSize - 1));
   const list = $("#mentions");
   const html = items.map(mentionHtml).join("");
   list.innerHTML = append ? list.innerHTML + html : (html || `<li class="empty">No mentions match these filters.</li>`);
-  $("#m-count").textContent = `(${fmt.format(count ?? 0)})`;
+  $("#m-count").textContent = `(${fmt.format(count ?? 0)}${grouped() ? ` stor${count === 1 ? "y" : "ies"}` : ""})`;
   $("#more").hidden = state.offset + items.length >= (count ?? 0);
 }
 
 function mentionHtml(m) {
   const sent = m.sentiment_label !== "neutral" ? `<span class="pill ${m.sentiment_label}">${m.sentiment_label}</span>` : "";
   const href = /^https?:\/\//.test(m.url) ? m.url : "#";
-  return `<li class="mention ${m.is_read ? "" : "unread"}" data-id="${m.id}">
+  const st = m.stories;
+  const verdict = st?.relevant ? `<span class="pill deal" title="Sorted by Claude">${esc(dealLine(st))}</span>`
+    : st?.relevant === false ? `<span class="pill nodeal" title="Claude sorted this as not about a deal">Not a deal</span>` : "";
+  const others = grouped() && st ? st.mention_count - 1 : 0;
+  return `<li class="mention ${m.is_read ? "" : "unread"} ${st?.relevant === false ? "not-deal" : ""}" data-id="${m.id}" data-story="${st?.id ?? ""}">
     <div>
       <a class="m-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
       <div class="m-meta">
@@ -528,8 +549,10 @@ function mentionHtml(m) {
         ${m.author ? `<span>${esc(m.author)}</span>` : ""}
         <span title="${esc(m.ts)}">${timeAgo(m.ts)}</span>
         ${sent}
+        ${verdict}
       </div>
-      ${m.snippet && m.snippet !== m.title ? `<p class="m-snippet">${esc(m.snippet)}</p>` : ""}
+      ${st?.summary ? `<p class="m-ai">${esc(st.summary)}</p>` : m.snippet && m.snippet !== m.title ? `<p class="m-snippet">${esc(m.snippet)}</p>` : ""}
+      ${others > 0 ? `<button class="icon-btn also-btn" aria-expanded="false">▸ Also reported ${others} more time${others === 1 ? "" : "s"} · ${fmt.format(st.source_count)} outlet${st.source_count === 1 ? "" : "s"}</button><ul class="m-also" hidden></ul>` : ""}
     </div>
     <div class="m-actions">
       <button class="icon-btn star ${m.starred ? "on" : ""}" title="Star">${m.starred ? "★ Starred" : "☆ Star"}</button>
@@ -554,15 +577,38 @@ function downloadCsv(name, cols, rows) {
 }
 
 const setMention = async (id, patch) => must(await sb.from("mentions").update(patch).eq("id", id));
+/** Read/unread applies to every report of a story when the list is grouped. */
+const setRead = async (li, isRead) => {
+  const story = grouped() && li.dataset.story ? Number(li.dataset.story) : null;
+  must(await (story ? sb.from("mentions").update({ is_read: isRead }).eq("story_id", story)
+    : sb.from("mentions").update({ is_read: isRead }).eq("id", Number(li.dataset.id))));
+};
+
+async function toggleAlso(li, btn) {
+  const list = $(".m-also", li);
+  const open = btn.getAttribute("aria-expanded") !== "true";
+  btn.setAttribute("aria-expanded", String(open));
+  btn.textContent = btn.textContent.replace(/^[▸▾]/, open ? "▾" : "▸");
+  list.hidden = !open;
+  if (!open || list.dataset.loaded) return;
+  const rows = must(await sb.from("mentions").select("id, title, url, source, source_name, ts")
+    .eq("story_id", Number(li.dataset.story)).neq("id", Number(li.dataset.id)).order("ts").limit(100));
+  list.innerHTML = rows.map((r) => `<li><a href="${esc(/^https?:\/\//.test(r.url) ? r.url : "#")}" target="_blank" rel="noopener noreferrer">${esc(r.title)}</a>` +
+    `<span class="muted">${esc(r.source_name || sourceLabel(r.source))} · <span title="${esc(r.ts)}">${timeAgo(r.ts)}</span></span></li>`).join("")
+    || `<li class="muted">The other reports have been deleted.</li>`;
+  list.dataset.loaded = "1";
+}
 
 $("#mentions").addEventListener("click", guard(async (e) => {
   const li = e.target.closest(".mention");
   if (!li) return;
   const id = Number(li.dataset.id);
-  if (e.target.closest(".m-title") && li.classList.contains("unread")) {
+  if (e.target.closest(".also-btn")) {
+    await toggleAlso(li, e.target.closest(".also-btn"));
+  } else if (e.target.closest(".m-title") && li.classList.contains("unread")) {
     li.classList.remove("unread");
     $(".read", li).textContent = "Mark unread";
-    await setMention(id, { is_read: true });
+    await setRead(li, true);
   } else if (e.target.closest(".star")) {
     const btn = e.target.closest(".star");
     const on = !btn.classList.contains("on");
@@ -571,7 +617,7 @@ $("#mentions").addEventListener("click", guard(async (e) => {
     btn.textContent = on ? "★ Starred" : "☆ Star";
   } else if (e.target.closest(".read")) {
     const read = li.classList.contains("unread");
-    await setMention(id, { is_read: read });
+    await setRead(li, read);
     li.classList.toggle("unread", !read);
     e.target.textContent = read ? "Mark unread" : "Mark read";
   }
@@ -595,10 +641,15 @@ $("#export").addEventListener("click", guard(async () => {
       rows.push(...data);
       if (data.length < 1000) break;
     }
-    const cols = ["ts", "keyword", "matched_keywords", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred"];
+    const cols = ["ts", "keyword", "matched_keywords", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred",
+      "story_id", "story_reports", "story_outlets", "ai_deal", "ai_deal_type", "ai_stage", "ai_amount", "ai_counterparty", "ai_summary"];
+    const story = { story_reports: "mention_count", story_outlets: "source_count", ai_deal_type: "deal_type", ai_stage: "stage",
+      ai_amount: "amount", ai_counterparty: "counterparty", ai_summary: "summary" };
     downloadCsv("mentions", cols, rows.map((m) => cols.map((c) =>
       c === "keyword" ? m.keywords?.term : c === "matched_keywords" ? (m.matched ?? []).join("; ")
-        : c === "source" ? sourceLabel(m.source) : m[c])));
+        : c === "source" ? sourceLabel(m.source)
+        : c === "ai_deal" ? (m.stories?.relevant == null ? "" : m.stories.relevant ? "yes" : "no")
+        : story[c] ? m.stories?.[story[c]] ?? "" : m[c])));
     if (rows.length >= 20000) toast("Exported the newest 20,000 mentions");
   } finally {
     btn.disabled = false;
@@ -606,7 +657,7 @@ $("#export").addEventListener("click", guard(async () => {
   }
 }, "export mentions"));
 
-["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard, "filter mentions")));
+["#f-keyword", "#f-source", "#f-sentiment", "#f-unread", "#f-starred", "#f-deal", "#f-grouped", "#f-deals"].forEach((s) => $(s).addEventListener("change", guard(refreshDashboard, "filter mentions")));
 let qTimer;
 $("#f-q").addEventListener("input", () => { clearTimeout(qTimer); qTimer = setTimeout(guard(refreshDashboard, "search mentions"), 300); });
 $$("#f-days button").forEach((b) => b.addEventListener("click", () => {
@@ -1266,6 +1317,7 @@ async function loadSettings() {
   fillSchedule(settings);
   loadSchedulerStatus().catch((err) => showError(err, "check the scheduler"));
   loadEmailSettings().catch((err) => showError(err, "load the email settings"));
+  loadAiStatus().catch((err) => showError(err, "load the AI sorting status"));
   loadTokens().catch((err) => showError(err, "load your Claude tokens"));
   $$(".admin-only").forEach((el) => (el.hidden = !isAdmin()));
   $(".admin-note").hidden = isAdmin();
@@ -1394,6 +1446,26 @@ $("#claude-card").addEventListener("click", async (e) => {
     toast("Couldn't copy automatically; select the text and copy it.");
   }
 });
+
+// ------------------------------------------------------------------ AI sorting (Claude)
+async function loadAiStatus() {
+  const st = await invoke({ action: "ai_status" }).catch((err) => ({ error: err.message }));
+  $("#ai-state").innerHTML = st.error ? `<span class="pill warn" title="${esc(st.error)}">Status unavailable</span>`
+    : st.configured ? `<span class="pill ok">On · ${esc(st.model)}</span>`
+    : `<span class="pill warn">Off</span>`;
+  $("#ai-detail").textContent = st.error ? "" : [
+    st.configured ? "" : "Stories are still grouped, but Claude doesn't sort them until an admin sets the ANTHROPIC_API_KEY function secret (see the README).",
+    st.pending ? `${fmt.format(st.pending)} stor${st.pending === 1 ? "y is" : "ies are"} waiting to be sorted; each run sorts what it has time for.` : "",
+    st.ungrouped_7d ? `${fmt.format(st.ungrouped_7d)} mention${st.ungrouped_7d === 1 ? "" : "s"} from the last 7 days ${st.ungrouped_7d === 1 ? "isn't" : "aren't"} grouped into a story yet.` : "",
+    st.last_error ? `Last story Claude couldn't sort: ${st.last_error}` : "",
+  ].filter(Boolean).join(" ");
+}
+
+$("#ai-organize").addEventListener("click", guard(async () => {
+  const r = await invoke({ action: "organize", days: 7 });
+  toast(r.ai ? "Sorting started. Stories update over the next few minutes; progress is on the Logs tab."
+    : "Grouping started. Claude sorting is off, so stories are grouped but not sorted.");
+}, "sort recent stories"));
 
 // ------------------------------------------------------------------ email (Microsoft 365)
 async function loadEmailSettings() {

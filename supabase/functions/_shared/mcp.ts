@@ -13,10 +13,15 @@ export interface Watchlist {
 export interface Company { id: number; term: string; category: string; ticker: string; region: string; enabled: boolean; lists: number[] }
 export interface MentionFilter {
   q?: string; watchlist_id?: number; keyword_id?: number; days?: number; sentiment?: string; source?: string; matched?: string;
+  deals_only?: boolean; deal_type?: string;
 }
 export interface Story {
   title: string; url: string; company: string; source: string; outlet: string; published_at: string | null;
   collected_at: string; sentiment: string; keywords: string[]; snippet: string; starred: boolean;
+  /** Claude's sorting, when done: "Acquisition · announced · $2 billion · with X", or "not a deal". */
+  deal?: string; ai_summary?: string;
+  /** How many outlets reported the same story. */
+  outlets_reporting?: number;
 }
 export interface DataSource {
   /** Ordered by name in the database (as the dashboard orders them). */
@@ -42,6 +47,11 @@ export interface DataSource {
 export class ToolError extends Error {}
 
 type Args = Record<string, unknown>;
+const DEAL_TYPE_ARG = {
+  type: "string",
+  enum: ["acquisition", "merger", "funding", "divestiture", "ipo", "joint_venture", "debt_financing", "property_deal", "other"],
+  description: "Only stories Claude sorted as this kind of deal",
+};
 const str = (a: Args, k: string) => (typeof a[k] === "string" && (a[k] as string).trim() ? (a[k] as string).trim() : undefined);
 const int = (a: Args, k: string, def: number, min: number, max: number) => {
   const n = a[k] === undefined ? def : Number(a[k]);
@@ -140,7 +150,9 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
     name: "search_stories",
     title: "Search stories",
     description: "Collected stories (news, social posts, press releases) that name a tracked company with one of the " +
-      "keywords, newest first. Filter by watchlist, company, matched keyword, words in the headline/snippet, period, sentiment.",
+      "keywords, newest first. The same news from several outlets is one story (outlets_reporting). Each story carries " +
+      "Claude's sorting when done: deal (kind, stage, amount, other party, or \"not a deal\") and ai_summary. Filter by " +
+      "watchlist, company, matched keyword, words in the headline/snippet, period, sentiment, deal type, or deals only.",
     inputSchema: {
       type: "object",
       properties: {
@@ -150,6 +162,8 @@ const READ_TOOLS: Array<Omit<Tool, "annotations">> = [
         query: { type: "string", description: "Words to find in the headline, snippet, author or outlet" },
         days: daysArg(7),
         sentiment: { type: "string", enum: ["positive", "neutral", "negative"] },
+        deals_only: { type: "boolean", default: false, description: "Leave out stories Claude sorted as not about a deal" },
+        deal_type: DEAL_TYPE_ARG,
         limit: { type: "integer", minimum: 1, maximum: 50, default: 20 },
       },
       additionalProperties: false,
@@ -245,9 +259,12 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
       const list = choice.list;
       const sentiment = str(args, "sentiment");
       if (sentiment && !["positive", "neutral", "negative"].includes(sentiment)) throw new ToolError("sentiment must be positive, neutral or negative");
+      const dealType = str(args, "deal_type");
+      if (dealType && !DEAL_TYPE_ARG.enum.includes(dealType)) throw new ToolError(`deal_type must be one of ${DEAL_TYPE_ARG.enum.join(", ")}`);
       const f: MentionFilter = {
         days: int(args, "days", 7, 1, 365), q: str(args, "query"), matched: str(args, "keyword")?.toLowerCase(),
         watchlist_id: list?.id, keyword_id: company?.id, sentiment,
+        ...(args.deals_only === true ? { deals_only: true } : {}), ...(dealType ? { deal_type: dealType } : {}),
       };
       const limit = int(args, "limit", 20, 1, 50);
       const { stories, total } = await ds.mentions(f, limit);
@@ -255,7 +272,10 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
         total_matching: total,
         showing: stories.length,
         ...(total > stories.length ? { note: `Showing the newest ${stories.length} of ${total}. Use story_stats for figures over all of them.` } : {}),
-        filters: { watchlist: list?.name ?? "All companies", company: company?.term, keyword: f.matched, query: f.q, days: f.days, sentiment },
+        filters: {
+          watchlist: list?.name ?? "All companies", company: company?.term, keyword: f.matched, query: f.q, days: f.days, sentiment,
+          deals_only: f.deals_only, deal_type: f.deal_type,
+        },
         ...defaultNote(choice),
         stories,
       };
@@ -272,6 +292,7 @@ export async function callTool(ds: DataSource, name: string, args: Args = {}): P
         filters: { watchlist: list?.name ?? "All companies", company: company?.term, query: str(args, "query"), days, sentiment },
         ...defaultNote(choice),
         total: s.total, unread: s.unread,
+        stories: s.stories, deals: s.deals, not_deals: s.not_deals, not_sorted_yet: s.unsorted, by_deal_type: s.by_deal_type,
         by_channel: s.by_source, by_company: s.by_keyword, by_sentiment: s.by_sentiment, top_outlets: s.top_outlets,
         per_day_utc: s.daily,
       };

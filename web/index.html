@@ -98,9 +98,24 @@
       <input id="f-q" type="search" placeholder="Search mentions…">
       <label class="check"><input id="f-unread" type="checkbox"> Unread</label>
       <label class="check"><input id="f-starred" type="checkbox"> Starred</label>
+      <select id="f-deal" title="Kind of deal, as sorted by Claude">
+        <option value="">Any deal type</option>
+        <option value="acquisition">Acquisition</option>
+        <option value="merger">Merger</option>
+        <option value="funding">Funding round</option>
+        <option value="divestiture">Sale / divestiture</option>
+        <option value="ipo">IPO / listing</option>
+        <option value="joint_venture">Joint venture</option>
+        <option value="debt_financing">Debt financing</option>
+        <option value="property_deal">Property deal</option>
+        <option value="other">Other deal</option>
+      </select>
+      <label class="check" title="Show each story once, with the other outlets that reported it"><input id="f-grouped" type="checkbox" checked> Group same story</label>
+      <label class="check" title="Hide stories Claude sorted as not about a deal (stories not sorted yet stay visible)"><input id="f-deals" type="checkbox" checked> Hide non-deals</label>
     </div>
 
     <div class="tiles">
+      <div class="tile"><div class="tile-label">Stories</div><div class="tile-value" id="t-stories">–</div><div class="tile-sub" id="t-stories-sub"></div></div>
       <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="t-total">–</div></div>
       <div class="tile"><div class="tile-label">Unread</div><div class="tile-value" id="t-unread">–</div></div>
       <div class="tile"><div class="tile-label">Net sentiment</div><div class="tile-value" id="t-net">–</div><div class="tile-sub" id="t-net-sub"></div></div>
@@ -397,6 +412,12 @@
           <div class="admin-only actions"><button class="btn primary">Save email settings</button> <span id="email-msg" class="muted"></span></div>
         </fieldset>
       </form>
+    </div>
+    <div class="card" id="ai-card">
+      <div class="card-head"><h3>AI sorting (Claude)</h3><span id="ai-state"></span></div>
+      <p class="muted">After each run, the same news reported by several outlets is grouped into one story. Claude then reads each new story and says whether it is really about a deal for the company, what kind of deal, its stage, the amount and the other party. Stories that only mention a company in passing are hidden on the dashboard (untick <b>Hide non-deals</b> to see them) and left out of email digests.</p>
+      <p class="muted" id="ai-detail"></p>
+      <div class="actions"><button class="btn" id="ai-organize" title="Group mentions from the last 7 days that have no story yet, and have Claude sort stories that are waiting">Sort the last 7 days now</button></div>
     </div>
     <div class="card">
       <h3>Collection</h3>
