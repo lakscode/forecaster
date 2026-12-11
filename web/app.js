@@ -763,12 +763,13 @@ function setDates(from, to) {
   await refreshDashboard();
 }, "filter by date")));
 // ---- filter sidebar: collapse, count of filters in use, reset
-const FS_KEY = "forecaster.filtersCollapsed";
+// Collapsed unless the person opened it last time ("1").
+const FS_KEY = "forecaster.filtersOpen";
 function setFiltersCollapsed(collapsed) {
   $("#dash-layout").classList.toggle("fs-collapsed", collapsed);
   $("#fs-toggle").setAttribute("aria-expanded", String(!collapsed));
   $("#fs-rail").setAttribute("aria-expanded", String(!collapsed));
-  localStorage.setItem(FS_KEY, collapsed ? "1" : "0");
+  localStorage.setItem(FS_KEY, collapsed ? "0" : "1");
   // The daily chart sizes itself to its card; redraw it for the new width.
   requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
 }
@@ -777,9 +778,9 @@ $("#fs-rail").addEventListener("click", () => {
   setFiltersCollapsed(false);
   $("#f-q").focus();
 });
-setFiltersCollapsed(localStorage.getItem(FS_KEY) === "1");
+setFiltersCollapsed(localStorage.getItem(FS_KEY) !== "1");
 
-/** Filters set away from their defaults (the watchlist doesn't count: it has its own default). */
+/** Filters in the sidebar set away from their defaults (the watchlist is above the page, not a sidebar filter). */
 function activeFilterCount() {
   const changed = [
     $("#f-q").value.trim(), $("#f-keyword").value, $("#f-topic").value, $("#f-source").value, $("#f-sentiment").value, $("#f-deal").value,

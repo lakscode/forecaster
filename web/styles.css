@@ -187,8 +187,9 @@ dialog .tbl { margin-bottom: 14px; }
 .toast { position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%); background: var(--text-primary); color: var(--surface-1); padding: 10px 16px; border-radius: 8px; z-index: 30; }
 
 /* ---------- dashboard filter sidebar ---------- */
-.dash-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 16px; align-items: start; }
-.dash-layout.fs-collapsed { grid-template-columns: 44px minmax(0, 1fr); }
+.dash-layout { display: grid; grid-template-columns: minmax(0, 1fr) 260px; gap: 16px; align-items: start; }
+.dash-layout.fs-collapsed { grid-template-columns: minmax(0, 1fr) 44px; }
+.dash-layout .filter-side { order: 2; }
 .filter-side { position: sticky; top: 64px; max-height: calc(100vh - 80px); overflow-y: auto; background: var(--surface-1);
   border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
 .fs-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
@@ -207,7 +208,9 @@ dialog .tbl { margin-bottom: 14px; }
 .fs-group .date-range label { display: grid; grid-template-columns: 40px 1fr; align-items: center; }
 .fs-group .date-range .link { align-self: flex-start; }
 .fs-rail { display: none; }
-.fs-group .wl-filter { font-weight: 600; }
+.dash-watchlist { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 16px; }
+.dash-watchlist label { font-weight: 600; }
+.dash-watchlist .wl-filter { font-weight: 600; min-width: 240px; max-width: 360px; }
 main:has(#view-dashboard.active) { max-width: 1520px; }
 .fs-collapsed .filter-side { padding: 8px 4px; overflow: visible; }
 .fs-collapsed .fs-head, .fs-collapsed .fs-body { display: none; }
@@ -219,6 +222,7 @@ main:has(#view-dashboard.active) { max-width: 1520px; }
 @media (max-width: 900px) {
   .dash-layout, .dash-layout.fs-collapsed { grid-template-columns: 1fr; }
   .filter-side { position: static; max-height: none; }
+  .dash-layout .filter-side { order: 0; }
   .fs-collapsed .fs-rail { flex-direction: row; justify-content: center; }
   .fs-collapsed .fs-rail-text { writing-mode: horizontal-tb; transform: none; }
   .tiles { grid-template-columns: repeat(2, 1fr); }

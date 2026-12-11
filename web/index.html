@@ -85,17 +85,12 @@
       <div class="fs-head">
         <h3>Filters <span class="fs-count" id="fs-count" hidden></span></h3>
         <button type="button" class="link" id="fs-reset" hidden>Reset</button>
-        <button type="button" class="icon-btn fs-toggle" id="fs-toggle" aria-expanded="true" aria-controls="fs-body" title="Hide filters">«</button>
+        <button type="button" class="icon-btn fs-toggle" id="fs-toggle" aria-expanded="true" aria-controls="fs-body" title="Hide filters">»</button>
       </div>
       <button type="button" class="fs-rail" id="fs-rail" title="Show filters" aria-controls="fs-body">
-        <span class="fs-rail-icon">»</span><span class="fs-rail-text">Filters</span><span class="fs-count" id="fs-rail-count" hidden></span>
+        <span class="fs-rail-icon">«</span><span class="fs-rail-text">Filters</span><span class="fs-count" id="fs-rail-count" hidden></span>
       </button>
       <div class="fs-body" id="fs-body">
-        <div class="fs-group">
-          <label class="fs-label" for="f-watchlist">Watchlist</label>
-          <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
-          <button type="button" class="btn wl-default" id="f-default" aria-pressed="false">☆ Make default</button>
-        </div>
         <div class="fs-group">
           <label class="fs-label" for="f-q">Search</label>
           <input id="f-q" type="search" placeholder="Words in the headline or text…">
@@ -154,6 +149,11 @@
       </div>
     </aside>
     <div class="dash-main">
+      <div class="dash-watchlist">
+        <label for="f-watchlist">Watchlist</label>
+        <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
+        <button type="button" class="btn wl-default" id="f-default" aria-pressed="false">☆ Make default</button>
+      </div>
 
     <div class="tiles">
       <div class="tile"><div class="tile-label">Stories</div><div class="tile-value" id="t-stories">–</div><div class="tile-sub" id="t-stories-sub"></div></div>
