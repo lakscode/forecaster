@@ -271,7 +271,7 @@ function filters() {
   if ($("#f-deal").value) f.deal_type = $("#f-deal").value;
   return f;
 }
-const grouped = () => $("#f-grouped").checked;
+const grouped = () => $("#f-grouped").checked && !$("#f-grouped").closest("label").hidden;
 
 // Kinds of deal Claude sorts stories into (DEAL_LABELS in supabase/functions/_shared/triage.ts).
 const DEAL_LABELS = {
@@ -519,15 +519,32 @@ $$("[data-table]").forEach((b) => b.addEventListener("click", () => {
 }));
 
 // Grouped: one row per story (its first report), with the story's outlet count and Claude's verdict.
-const mentionQuery = (from, to, group = grouped()) => sb.rpc(group ? "story_mentions" : "filtered_mentions", { f: filters() }, { count: "exact" })
-  .select("*, keywords(term), stories(*)").order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+// storiesReady turns false when the database doesn't have stories yet (migration 20261211000000 not pushed):
+// the list then falls back to plain mentions instead of failing.
+let storiesReady = true;
+const mentionQuery = (from, to) => sb.rpc(storiesReady && grouped() ? "story_mentions" : "filtered_mentions", { f: filters() }, { count: "exact" })
+  .select(storiesReady ? "*, keywords(term), stories(*)" : "*, keywords(term)")
+  .order("ts", { ascending: false }).order("id", { ascending: false }).range(from, to);
+
+async function fetchMentions(from, to) {
+  let res = await mentionQuery(from, to);
+  // PGRST202: no such function; PGRST200: no stories relationship. Both mean the stories migration is missing.
+  if (res.error && storiesReady && ["PGRST202", "PGRST200"].includes(res.error.code)) {
+    storiesReady = false;
+    for (const id of ["#f-grouped", "#f-deals", "#f-deal"]) $(id).closest("label, select").hidden = true;
+    console.warn("[Forecaster] Stories aren't in the database yet; showing mentions ungrouped.", res.error.message);
+    toast("Stories and AI sorting aren't set up in the database yet, so mentions are shown one by one. An admin needs to run npm run db:push.");
+    res = await mentionQuery(from, to);
+  }
+  return must(res);
+}
 
 async function loadMentions(append) {
-  const { data: items, count } = must(await mentionQuery(state.offset, state.offset + state.pageSize - 1));
+  const { data: items, count } = await fetchMentions(state.offset, state.offset + state.pageSize - 1);
   const list = $("#mentions");
   const html = items.map(mentionHtml).join("");
   list.innerHTML = append ? list.innerHTML + html : (html || `<li class="empty">No mentions match these filters.</li>`);
-  $("#m-count").textContent = `(${fmt.format(count ?? 0)}${grouped() ? ` stor${count === 1 ? "y" : "ies"}` : ""})`;
+  $("#m-count").textContent = `(${fmt.format(count ?? 0)}${storiesReady && grouped() ? ` stor${count === 1 ? "y" : "ies"}` : ""})`;
   $("#more").hidden = state.offset + items.length >= (count ?? 0);
 }
 
@@ -637,7 +654,7 @@ $("#export").addEventListener("click", guard(async () => {
   try {
     const rows = [];
     for (let from = 0; from < 20000; from += 1000) {
-      const { data } = must(await mentionQuery(from, from + 999));
+      const { data } = await fetchMentions(from, from + 999);
       rows.push(...data);
       if (data.length < 1000) break;
     }
