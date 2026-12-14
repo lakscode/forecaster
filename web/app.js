@@ -640,7 +640,8 @@ function mentionHtml(m) {
 
 function csvCell(v) {
   let s = String(v ?? "");
-  if (/^[=+\-@]/.test(s)) s = "'" + s; // keep spreadsheet apps from evaluating formulas
+  // Keep spreadsheet apps from evaluating formulas; plain numbers such as -0.333 stay numbers.
+  if (/^[=+\-@]/.test(s) && !/^-?\d+(\.\d+)?$/.test(s)) s = "'" + s;
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 function downloadCsv(name, cols, rows) {
@@ -763,6 +764,25 @@ $("#mark-read").addEventListener("click", guard(async () => {
   await refreshDashboard();
 }, "mark mentions as read"));
 
+/** Every report of the exported stories that have more than one, oldest first, keyed by story id. */
+async function storyReports(rows) {
+  const ids = [...new Set(rows.filter((m) => m.story_id && m.stories?.mention_count > 1).map((m) => m.story_id))];
+  const byStory = new Map();
+  for (let i = 0; i < ids.length; i += 200) {
+    const chunk = ids.slice(i, i + 200);
+    for (let from = 0; ; from += 1000) {
+      const data = must(await sb.from("mentions").select("id, story_id, url, source, source_name")
+        .in("story_id", chunk).order("ts").order("id").range(from, from + 999));
+      for (const r of data) {
+        if (!byStory.has(r.story_id)) byStory.set(r.story_id, []);
+        byStory.get(r.story_id).push(r);
+      }
+      if (data.length < 1000) break;
+    }
+  }
+  return byStory;
+}
+
 $("#export").addEventListener("click", guard(async () => {
   const btn = $("#export");
   btn.disabled = true;
@@ -775,13 +795,28 @@ $("#export").addEventListener("click", guard(async () => {
       if (data.length < 1000) break;
     }
     const cols = ["ts", "keyword", "matched_keywords", "source", "source_name", "author", "title", "url", "snippet", "sentiment_label", "sentiment", "starred",
-      "story_id", "story_reports", "story_outlets", "ai_deal", "ai_deal_type", "ai_stage", "ai_amount", "ai_counterparty", "ai_summary"];
+      "story_id", "story_reports", "story_outlets", "ai_deal", "ai_deal_type", "ai_stage", "ai_amount", "ai_counterparty", "ai_summary",
+      "other_outlets", "other_links"];
     const story = { story_reports: "mention_count", story_outlets: "source_count", ai_deal_type: "deal_type", ai_stage: "stage",
       ai_amount: "amount", ai_counterparty: "counterparty", ai_summary: "summary" };
+    // One row per story: list the story's other reports. One row per article: left empty.
+    // If that read fails, the file is still exported, with those two columns empty.
+    let reports = new Map();
+    if (storiesReady && grouped()) {
+      try {
+        reports = await storyReports(rows);
+      } catch (err) {
+        console.warn("[Forecaster] Couldn't load the other reports for the export.", err);
+        toast("Couldn't load the other outlets, so the other_outlets and other_links columns are empty. Try exporting again.");
+      }
+    }
+    const others = (m) => (reports.get(m.story_id) ?? []).filter((r) => r.id !== m.id);
     downloadCsv("mentions", cols, rows.map((m) => cols.map((c) =>
       c === "keyword" ? m.keywords?.term : c === "matched_keywords" ? (m.matched ?? []).join("; ")
         : c === "source" ? sourceLabel(m.source)
         : c === "ai_deal" ? (m.stories?.relevant == null ? "" : m.stories.relevant ? "yes" : "no")
+        : c === "other_outlets" ? others(m).map((r) => r.source_name || sourceLabel(r.source)).join("; ")
+        : c === "other_links" ? others(m).map((r) => r.url).join("; ")
         : story[c] ? m.stories?.[story[c]] ?? "" : m[c])));
     if (rows.length >= 20000) toast("Exported the newest 20,000 mentions");
   } finally {
