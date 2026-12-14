@@ -9,7 +9,8 @@ import {
   type GroupItem, groupStories, planStories, similarity, type StoryPlan, type StoryStore, stripOutlet, titleTokens,
 } from "../supabase/functions/_shared/stories.ts";
 import {
-  type ClaudeReply, parseTriage, type StoryForTriage, type TriageResult, triageRequest, triageStories, type TriageStore,
+  type ClaudeReply, parseTriage, pickExamples, type StoryForTriage, type TriageExample, type TriageResult, triageRequest, triageStories,
+  type TriageStore,
 } from "../supabase/functions/_shared/triage.ts";
 
 const DAY = 86_400_000;
@@ -181,6 +182,52 @@ test("triageStories leaves batches for the next run when the time budget is used
   const summary = await triageStories(store, async () => reply([]), { budgetMs: -1, batchSize: 1 });
   assert.equal(saved.length, 0);
   assert.equal(summary.left, 3);
+});
+
+// ---------------------------------------------------------------- corrections as examples
+const correction = (company: string, extra: Partial<TriageExample> = {}): TriageExample => ({
+  company, headlines: [`${company} named in top 10 landlords list`, "Second", "Third"], relevant: false, deal_type: "none",
+  note: "Only a list", claude: { relevant: true, deal_type: "acquisition" }, ...extra,
+});
+
+test("pickExamples puts the batch's companies first, then the newest others, up to the limit", () => {
+  const examples = [correction("Brookfield"), correction("Blackstone"), correction("Prologis"), correction("blackstone", { note: "older" })];
+  const picked = pickExamples(examples, [story(1)], 3);
+  assert.deepEqual(picked.map((e) => e.company), ["Blackstone", "blackstone", "Brookfield"]);
+  assert.equal(pickExamples([], [story(1)]).length, 0);
+});
+
+test("triageRequest shows corrections before the stories, and none when there are none", () => {
+  const plain = (triageRequest([story(1)]).messages as Array<{ content: string }>)[0].content;
+  assert.doesNotMatch(plain, /<corrections>/);
+  const req = triageRequest([story(1)], undefined, [
+    correction("Blackstone"),
+    correction("Prologis", { relevant: true, deal_type: "property_deal", note: "", claude: null }),
+  ]);
+  const msg = (req.messages as Array<{ content: string }>)[0].content;
+  assert.ok(msg.indexOf("<corrections>") < msg.indexOf("<stories>"));
+  const block = JSON.parse(msg.slice(msg.indexOf("<corrections>") + 13, msg.indexOf("</corrections>")));
+  assert.deepEqual(block[0], {
+    company: "Blackstone", headlines: ["Blackstone named in top 10 landlords list", "Second"],
+    correct: { relevant: false, deal_type: "none" }, you_said: { relevant: true, deal_type: "acquisition" }, team_note: "Only a list",
+  });
+  assert.deepEqual(block[1], { company: "Prologis", headlines: ["Prologis named in top 10 landlords list", "Second"], correct: { relevant: true, deal_type: "property_deal" } });
+  assert.match(String(req.system), /<corrections>/);
+});
+
+test("triageStories sends the team's corrections with each batch, and sorts without them if they can't be read", async () => {
+  const { store } = triageMemory([1, 2].map((id) => story(id)));
+  let asked = 0;
+  store.triageExamples = async (limit) => (asked = limit, [correction("Blackstone")]);
+  const seen: string[] = [];
+  await triageStories(store, async (req) => (seen.push((req.messages as Array<{ content: string }>)[0].content), reply([verdict(1), verdict(2)])));
+  assert.equal(asked, 40);
+  assert.match(seen[0], /<corrections>[\s\S]*Only a list/);
+
+  const broken = triageMemory([story(3)]);
+  broken.store.triageExamples = async () => { throw new Error("relation does not exist"); };
+  const summary = await triageStories(broken.store, async () => reply([verdict(3)]));
+  assert.equal(summary.sorted, 1);
 });
 
 // ---------------------------------------------------------------- digest

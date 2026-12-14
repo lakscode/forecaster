@@ -162,6 +162,10 @@ Stories go to Claude in batches of 12. If Claude declines a batch, the API re-ru
 
 Sorting runs after the searches. A run's searches, sorting and email all have to fit within the function's time limit (`FUNCTION_TIME_LIMIT_SECONDS`): 150 seconds on Supabase's free plan, which is the default, or 400 on paid plans. The last 25 seconds are kept for email. With sorting on, sorting gets up to `TRIAGE_BUDGET_SECONDS` (default 45). Searches get the rest, up to `RUN_BUDGET_SECONDS`, which with the free-plan defaults is 80 seconds. The searches that don't fit move to the next run, as usual. On a paid plan, set `FUNCTION_TIME_LIMIT_SECONDS=400` to give each run more time. The run's logs are saved before sorting starts. Each run sorts up to `TRIAGE_MAX_STORIES` stories (default 120). Stories that don't fit, or whose batch failed, are sorted on a later run. A story whose batch fails 3 times is marked *failed* and stays visible. Without an API key, stories are still grouped but not sorted.
 
+**Correcting Claude.** When Claude gets a story wrong, use **✕ Not a deal**, **✓ It's a deal** or **Change deal type** on the story in the dashboard. You can add an optional reason. The correction replaces Claude's verdict everywhere: the dashboard and its filters, activity scores, email digests and briefs, and the Claude connector. Claude never overwrites it. The pill shows *· corrected*; hover over it to see who corrected the story, when and why. **Undo correction** goes back to Claude's verdict. If the story was corrected before Claude sorted it, Undo returns it to *not sorted yet*. Every correction is written to the Logs tab (source `review`).
+
+Corrections also teach Claude. Each sorting request includes up to 12 recent corrections from the last 180 days, with the batch's own companies first. Each one shows the headline, what Claude said, the correct answer and the reason given. Claude follows the same judgement for similar stories. Migration `20261214000000_story_feedback.sql` adds this feature (`review_story()`, `undo_story_review()`, `triage_examples()`).
+
 Mentions collected before this feature have no story. **Settings > AI sorting > Sort the last 7 days now** groups them, then sorts every story that is still waiting. This button also tells you whether sorting is on and how many stories are waiting.
 
 To turn sorting on:
@@ -267,6 +271,25 @@ Emails are sent through **Microsoft 365** (Microsoft Graph `sendMail`, app-only)
 The Watchlist card shows *Email on · sends from …* once the four `M365_*` secrets are set. Client secrets expire; when one does, emails fail with "Microsoft sign-in failed". The failure is shown in the run history and the Logs tab. Create a new secret and set `M365_CLIENT_SECRET` again.
 
 Migration `20261209000011_watchlist_schedule_email.sql` adds the schedule and recipient columns.
+
+### Brief written by Claude
+
+Each list's **Brief** card sends a short report written by Claude, separate from the per-run digest:
+
+- **When:** the days of the week you tick, at one time, in a time zone you choose. For a weekly brief, tick one day, for example Monday 08:00.
+- **To:** its own recipients, up to 50. They can differ from the digest's recipients. **Use the same recipients as the email above** copies those addresses.
+- **What:** the list's stories since the last brief. The first brief covers the last 7 days, and a brief never reaches back more than 31 days. Claude (model `claude-opus-5-5`, medium effort) writes:
+  - a headline naming the main development
+  - a 2–4 sentence overview
+  - up to 6 key deals, each with a one-line reason and a link to the article
+  - themes and items to watch, when there are any
+
+  The email also gives the figures (stories, deals, not sorted yet, set aside), names the companies busier than usual, and lists the other stories with links. Stories set aside as not deals are left out.
+- **Without Claude:** if `ANTHROPIC_API_KEY` isn't set or Claude fails, the brief still goes out with the figures and the deal list, and says why Claude's summary is missing. A quiet period still sends a short "no new stories" brief.
+
+The scheduler checks every 5 minutes. A due brief goes out before any collection run, which then starts on the next tick. Each scheduled brief is tried once per slot, so a failing send isn't retried every 5 minutes. The card shows the last attempt's outcome. Paused lists send no brief. **Send test brief** sends a `[Test]` brief of the last 7 days to the brief's recipients. **Send brief now** sends the real brief at once, covering the period since the last brief. Migration `20261214000001_watchlist_brief.sql` adds the `brief_*` columns. The writing prompt and the email layout are in `supabase/functions/_shared/brief.ts`.
+
+**Cost:** one request per brief, roughly 10,000–20,000 input tokens and 2,000 output tokens: about $0.10 at Claude Opus 5.5 prices.
 
 ## Logs and errors
 

@@ -258,6 +258,40 @@
       </form>
     </div>
 
+    <div class="card" id="wl-brief" hidden>
+      <div class="card-head"><h3>Brief for <span id="wl-brief-name"></span></h3><span id="wl-brief-ai" class="small"></span></div>
+      <form id="wl-brief-form" class="stack-form">
+        <label class="check"><input type="checkbox" name="brief_enabled"> Email a brief written by Claude on a schedule</label>
+        <p class="muted small">Claude reads the list's stories since the last brief (the last 7 days for the first one) and writes a short report: the main development, key deals with links, themes and what to watch. Stories set aside as not deals are left out. If Claude isn't available, the brief still goes out with the figures and the deal list.</p>
+        <fieldset class="weekdays" aria-label="Days to send the brief">
+          <span class="fs-label">Send on</span>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="1"> Mon</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="2"> Tue</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="3"> Wed</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="4"> Thu</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="5"> Fri</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="6"> Sat</label>
+          <label class="check"><input type="checkbox" name="brief_weekdays" value="7"> Sun</label>
+        </fieldset>
+        <div class="daily-box">
+          <label>At <input type="time" name="brief_time" value="08:00" required></label>
+          <label>Time zone <select name="brief_timezone" id="wl-brief-tz"></select></label>
+        </div>
+        <label>Send the brief to
+          <input name="brief_to" type="text" placeholder="partner@restack.com, analyst@restack.com" maxlength="2000" autocomplete="off">
+        </label>
+        <div><button type="button" class="link" id="wl-brief-copy">Use the same recipients as the email above</button></div>
+        <p class="muted" id="wl-brief-next"></p>
+        <div class="actions">
+          <button class="btn primary">Save brief</button>
+          <button type="button" class="btn" id="wl-brief-test" title="A [Test] brief of the last 7 days to these recipients">Send test brief</button>
+          <button type="button" class="btn" id="wl-brief-now" title="Send the brief now, covering the period since the last brief">Send brief now</button>
+          <span id="wl-brief-msg" class="muted"></span>
+        </div>
+        <span class="muted small" id="wl-brief-last"></span>
+      </form>
+    </div>
+
     <div class="filters">
       <select id="w-category"><option value="">All categories</option></select>
       <select id="w-region"><option value="">All regions</option></select>
@@ -538,6 +572,34 @@
     <label>Ticker <input name="ticker" maxlength="20" autocomplete="off" placeholder="e.g. BX"></label>
     <label>Exclude terms <span class="muted small">(comma-separated)</span> <input name="exclude" maxlength="1000" autocomplete="off"></label>
     <p class="muted small">News, Reddit, YouTube and X searches look for any of these names in one query; Hacker News, Mastodon and Bluesky search the main name only. Your own sites and feeds count a story that uses any name, or the ticker written as $BX, NYSE: BX or (BX). Avoid very short or common names: they bring in unrelated stories.</p>
+    <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div>
+  </form>
+</dialog>
+<dialog id="review-dialog">
+  <form method="dialog" id="review-dialog-form" class="stack">
+    <h3>Correct this story</h3>
+    <p id="review-headline"></p>
+    <p class="muted small" id="review-claude"></p>
+    <fieldset class="review-choice">
+      <legend>Is this story about a deal involving the company?</legend>
+      <label class="check"><input type="radio" name="relevant" value="no"> No, not a deal</label>
+      <label class="check"><input type="radio" name="relevant" value="yes"> Yes, it's a deal</label>
+    </fieldset>
+    <label id="review-type-wrap">Kind of deal
+      <select name="deal_type">
+        <option value="acquisition">Acquisition</option>
+        <option value="merger">Merger</option>
+        <option value="funding">Funding round</option>
+        <option value="divestiture">Sale / divestiture</option>
+        <option value="ipo">IPO / listing</option>
+        <option value="joint_venture">Joint venture</option>
+        <option value="debt_financing">Debt financing</option>
+        <option value="property_deal">Property deal</option>
+        <option value="other">Other deal</option>
+      </select></label>
+    <label>Why? <span class="muted small">(optional; Claude reads this when it sorts similar stories)</span>
+      <input name="note" maxlength="500" autocomplete="off" placeholder="e.g. Only names the company in a list of top landlords"></label>
+    <p class="muted small">Your correction replaces Claude's verdict on the dashboard, in digests and in Claude's answers. Claude won't change it.</p>
     <div class="actions"><button class="btn" value="cancel" formnovalidate>Cancel</button><button class="btn primary" value="save">Save</button></div>
   </form>
 </dialog>

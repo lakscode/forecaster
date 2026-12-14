@@ -4,6 +4,8 @@
 //   POST {action: "email_status"}      is Microsoft 365 email set up? (signed-in member)
 //   POST {action: "test_email", watchlist_id}  send a [Test] digest of the list's last 7 days to its recipients
 //   POST {action: "send_email", watchlist_id, period: "since_last"|"1"|"7"|"30"}  email the list's stories now
+//   POST {action: "send_brief", watchlist_id, test?}  write the list's brief with Claude and email it to the brief's
+//        recipients now (test: [Test] subject, doesn't move "last sent"); the scheduler sends briefs when due
 //   POST {action: "ai_status"}         is AI sorting set up, and how many stories wait for it? (signed-in member)
 //   POST {action: "organize", days?}   group the last `days` (default 7) of ungrouped mentions into stories and
 //        sort pending stories with Claude, in the background (signed-in member)
@@ -18,6 +20,7 @@ import { catalogue, type Ctx } from "../_shared/collectors.ts";
 import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
 import { type Activity, buildDigest, digestEntries, emailConfig, sendMail, type StoryInfo } from "../_shared/email.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
+import { briefInput, buildBriefEmail, periodLabel, writeBrief } from "../_shared/brief.ts";
 import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
 import { groupStories, type GroupItem } from "../_shared/stories.ts";
 import { type Classify, type ClaudeReply, TRIAGE_MODEL, triageStories } from "../_shared/triage.ts";
@@ -176,6 +179,11 @@ function supabaseStore(db: SupabaseClient): Store {
     async triageFailed(ids, error) {
       must(await db.rpc("triage_failed", { p_ids: ids, p_error: error }));
     },
+    async triageExamples(limit) {
+      const res = await db.rpc("triage_examples", { p_limit: limit });
+      if (res.error?.code === "PGRST202") return []; // database without migration 20261214000000 yet
+      return must(res) ?? [];
+    },
     async markChecked(pairs) {
       const now = new Date().toISOString();
       for (let i = 0; i < pairs.length; i += 500) {
@@ -278,6 +286,94 @@ async function emailWatchlist(db: SupabaseClient, ctx: Ctx, log: Logger, runId: 
   }
 }
 
+// ---------------------------------------------------------------- briefs
+const BRIEF_DEFAULT_DAYS = 7;
+const BRIEF_MAX_DAYS = 31;
+
+/**
+ * For cron calls: the active list whose brief slot has passed and hasn't been tried since (the one waiting
+ * longest first). Marks it as tried, so a failing send is not retried every 5 minutes.
+ */
+async function dueBrief(db: SupabaseClient): Promise<{ id: number; name: string } | null> {
+  const { data: lists, error } = await db.from("watchlists")
+    .select("id, name, brief_weekdays, brief_time, brief_timezone, brief_last_try_at").eq("enabled", true).eq("brief_enabled", true);
+  if (error) return null; // e.g. database without migration 20261214000001: no briefs
+  const now = new Date();
+  const due = (lists ?? []).filter((l) => scheduleDue({
+    schedule_mode: "daily", interval_minutes: 1440, daily_times: [l.brief_time], timezone: l.brief_timezone, weekdays: l.brief_weekdays,
+  }, l.brief_last_try_at ? new Date(l.brief_last_try_at) : null, now))
+    .sort((a, b) => (a.brief_last_try_at ?? "").localeCompare(b.brief_last_try_at ?? ""));
+  if (!due.length) return null;
+  await db.from("watchlists").update({ brief_last_try_at: now.toISOString() }).eq("id", due[0].id);
+  return { id: due[0].id, name: due[0].name };
+}
+
+/**
+ * Write a list's brief and email it to the brief's recipients. The period runs from the last brief sent
+ * (at most 31 days back) or the last 7 days. Never throws: the outcome goes to brief_status and the Logs tab.
+ */
+async function sendBrief(
+  db: SupabaseClient, ctx: Ctx, log: Logger, watchlistId: number,
+  opts: { test: boolean; by: string; startedAt: number },
+): Promise<{ sent?: boolean; to?: string[]; stories?: number; deals?: number; ai?: boolean; ai_error?: string; period?: string; error?: string; status?: number }> {
+  let status = "";
+  let listName = "";
+  try {
+    const { data: wl, error } = await db.from("watchlists")
+      .select("name, brief_to, brief_timezone, brief_last_sent_at").eq("id", watchlistId).maybeSingle();
+    if (error) {
+      return { error: error.code === "42703" ? "Briefs need the latest database update (migration 20261214000001). Ask an admin to run it." : error.message, status: 500 };
+    }
+    if (!wl) return { error: "That watchlist no longer exists. Reload the page.", status: 404 };
+    listName = wl.name;
+    const to: string[] = wl.brief_to ?? [];
+    if (!to.length) {
+      status = "Not sent: no recipients";
+      return { error: `Add at least one brief recipient to "${wl.name}" and save first.`, status: 400 };
+    }
+    ctx = { ...ctx, env: await mailEnv(db, ctx.env) };
+    if (!emailConfig(ctx.env).configured) {
+      status = "Not sent: email isn't set up (Settings > Email)";
+      return { error: NOT_SET_UP, status: 400 };
+    }
+
+    const now = new Date();
+    const last = wl.brief_last_sent_at ? new Date(wl.brief_last_sent_at) : null;
+    const earliest = new Date(now.getTime() - BRIEF_MAX_DAYS * 86_400_000);
+    const since = !opts.test && last && last > earliest ? last : new Date(now.getTime() - BRIEF_DEFAULT_DAYS * 86_400_000);
+    const period = periodLabel(since, now, wl.brief_timezone);
+    const rows = await listStories(db, watchlistId, since, 1000);
+    const stories = await storyInfo(db, rows);
+    const companies = await companyNames(db, rows);
+    const { input, entries } = briefInput({
+      listName: wl.name, periodLabel: period, rows, companies, stories, activity: await listActivity(db, watchlistId, log),
+    });
+    // Leave time to send the email before the function's time limit.
+    const timeoutMs = Math.max(5_000, Math.min(110_000, opts.startedAt + TIME_LIMIT_MS - RESERVE_MS - Date.now()));
+    const ai = await writeBrief(claudeClassifier(), input, timeoutMs);
+    if (ai.error) log.warn("brief", `Claude couldn't write the brief for "${wl.name}"; sending it without the written summary: ${ai.error}`);
+    const mail = buildBriefEmail({ input, entries, companies, brief: ai.brief, aiError: ai.error, appUrl: ctx.env.APP_URL });
+    if (opts.test) mail.subject = `[Test] ${mail.subject}`;
+    await sendMail(ctx, to, mail);
+
+    const c = input.counts;
+    status = `${opts.test ? "Test sent" : "Sent"} to ${to.length} recipient${to.length === 1 ? "" : "s"}: ` +
+      `${c.stories} stor${c.stories === 1 ? "y" : "ies"}, ${c.deals} deal${c.deals === 1 ? "" : "s"}${ai.brief ? "" : " (without Claude's summary)"}`;
+    if (!opts.test) await db.from("watchlists").update({ brief_last_sent_at: now.toISOString() }).eq("id", watchlistId);
+    log.info("brief", `${opts.test ? "Test brief" : "Brief"} for "${wl.name}" (${period}) sent by ${opts.by}`,
+      { to, stories: c.stories, deals: c.deals, set_aside: c.setAside, ai: Boolean(ai.brief), model: ai.model, subject: mail.subject });
+    return { sent: true, to, stories: c.stories, deals: c.deals, ai: Boolean(ai.brief), ai_error: ai.error, period };
+  } catch (err) {
+    const message = (err as Error)?.message ?? String(err);
+    status = `Failed: ${message}`.slice(0, 300);
+    log.error("brief", `Brief${listName ? ` for "${listName}"` : ""} failed`, errorDetails(err));
+    return { error: message, status: 502 };
+  } finally {
+    if (status && !opts.test) await db.from("watchlists").update({ brief_status: status }).eq("id", watchlistId);
+    await log.flush();
+  }
+}
+
 /** Scheduled calls carry x-cron-secret: generated in Vault by the database (or the older CRON_SECRET env). */
 async function checkCronSecret(db: SupabaseClient, presented: string): Promise<boolean> {
   if (!presented) return false;
@@ -350,10 +446,22 @@ async function handle(req: Request): Promise<Response> {
   if (action === "organize" && !isCron) return await organize(db, log, body, userEmail);
   if (action === "test_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, true);
   if (action === "send_email" && !isCron) return await sendListEmail(db, ctx, log, body, userEmail, false);
+  if (action === "send_brief" && !isCron) {
+    if (!Number.isInteger(body.watchlist_id)) return json({ error: "Choose a watchlist first." }, 400);
+    const r = await sendBrief(db, ctx, log, body.watchlist_id, { test: body.test === true, by: userEmail ?? "a member", startedAt });
+    return json(r, r.error ? (r.status ?? 400) : 200);
+  }
   if (action !== "run") return json({ error: `Unknown action "${action}"` }, 400);
 
   let job: { watchlistId: number | null; name: string } | null = null;
   if (isCron) {
+    // A brief that is due goes first; one thing per tick, so collection waits for the next tick (5 minutes).
+    const brief = await dueBrief(db);
+    if (brief) {
+      await db.from("app_settings").update({ last_cron_at: new Date().toISOString() }).eq("id", 1); // scheduler checked in
+      EdgeRuntime.waitUntil(sendBrief(db, ctx, log, brief.id, { test: false, by: "the schedule", startedAt }));
+      return json({ brief: brief.name }, 202);
+    }
     job = await dueJob(db);
     if (!job) {
       log.debug("cron", "Scheduled check: no run due");
@@ -408,13 +516,13 @@ async function markStaleRuns(db: SupabaseClient, log: Logger) {
 }
 
 /** Stories for a list's companies collected since a time, newest first (max 200). */
-async function listStories(db: SupabaseClient, watchlistId: number, since: Date): Promise<MentionRow[]> {
+async function listStories(db: SupabaseClient, watchlistId: number, since: Date, limit = 200): Promise<MentionRow[]> {
   const { data: members } = await db.from("watchlist_companies").select("keyword_id").eq("watchlist_id", watchlistId);
   const ids = (members ?? []).map((m) => m.keyword_id);
   if (!ids.length) return [];
   const { data, error } = await db.from("mentions")
     .select("id, keyword_id, source, source_name, title, url, snippet, author, published_at, sentiment, sentiment_label, dedupe_key, matched, story_id")
-    .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(200);
+    .in("keyword_id", ids).gte("fetched_at", since.toISOString()).order("fetched_at", { ascending: false }).limit(limit);
   if (error) throw new Error(error.message);
   return (data ?? []) as MentionRow[];
 }

@@ -5,6 +5,8 @@ export interface Schedule {
   interval_minutes: number;
   daily_times: string[]; // "HH:MM" in `timezone`
   timezone: string; // IANA name, e.g. "Asia/Kolkata"
+  /** Daily mode only: run on these days of the week (1 = Monday … 7 = Sunday, in `timezone`); all days when empty. */
+  weekdays?: number[];
 }
 
 /** How long after a daily slot a missed run is still made up (e.g. the project was paused). */
@@ -48,12 +50,16 @@ export function validTimezone(tz: string): boolean {
   }
 }
 
+/** Day of the week of a calendar date: 1 = Monday … 7 = Sunday. */
+const isoWeekday = (y: number, m: number, d: number) => new Date(Date.UTC(y, m - 1, d)).getUTCDay() || 7;
+
 /** Daily slots from `fromDay` to `toDay` days relative to today (in the schedule's timezone), sorted. */
 function dailySlots(s: Schedule, now: Date, fromDay: number, toDay: number): Date[] {
   const tz = validTimezone(s.timezone) ? s.timezone : "UTC";
   const out: Date[] = [];
   for (let delta = fromDay; delta <= toDay; delta++) {
     const [y, m, d] = zonedDate(now, tz, delta);
+    if (s.weekdays?.length && !s.weekdays.includes(isoWeekday(y, m, d))) continue;
     for (const t of s.daily_times) {
       const [hh, mm] = t.split(":").map(Number);
       if (Number.isInteger(hh) && Number.isInteger(mm)) out.push(zonedToUtc(y, m, d, hh, mm, tz));
@@ -83,7 +89,7 @@ export function nextRunAt(s: Schedule, lastRunStartedAt: Date | null, now = new 
   }
   if (s.schedule_mode === "daily") {
     if (isDue(s, lastRunStartedAt, now)) return now;
-    return dailySlots(s, now, 0, 1).find((t) => t > now) ?? null;
+    return dailySlots(s, now, 0, 7).find((t) => t > now) ?? null;
   }
   return null;
 }

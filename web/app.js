@@ -250,6 +250,8 @@ const hideTip = () => (tip.hidden = true);
 const state = {
   user: null, role: null, sources: FALLBACK_SOURCES, keywords: [], days: "7", offset: 0, pageSize: 50,
   stats: null, settings: null, runs: [], booted: false,
+  /** Stories shown in the list, by id (for the correction dialog). */
+  storyById: new Map(),
 };
 const isAdmin = () => state.role === "admin";
 /** A–Z, ignoring case and accents, the same everywhere companies are listed. */
@@ -565,7 +567,8 @@ async function fetchMentions(from, to) {
 async function loadMentions(append) {
   const { data: items, count } = await fetchMentions(state.offset, state.offset + state.pageSize - 1);
   const list = $("#mentions");
-  if (!append) state.lastDay = null;
+  if (!append) { state.lastDay = null; state.storyById.clear(); }
+  for (const m of items) if (m.stories) state.storyById.set(m.stories.id, m.stories);
   // The list is newest first; a heading starts each new day (continuing across "Load more").
   const html = items.map((m) => {
     const day = dayKey(m.ts);
@@ -600,8 +603,16 @@ function mentionHtml(m) {
   const sent = m.sentiment_label !== "neutral" ? `<span class="pill ${m.sentiment_label}">${m.sentiment_label}</span>` : "";
   const href = /^https?:\/\//.test(m.url) ? m.url : "#";
   const st = m.stories;
-  const verdict = st?.relevant ? `<span class="pill deal" title="Sorted by Claude">${esc(dealLine(st))}</span>`
-    : st?.relevant === false ? `<span class="pill nodeal" title="Claude sorted this as not about a deal">Not a deal</span>` : "";
+  const by = st?.reviewed_at ? `Corrected by ${st.reviewed_by || "a team member"} on ${new Date(st.reviewed_at).toLocaleDateString()}` +
+    `${st.review_note ? `: ${st.review_note}` : ""}` : "";
+  const verdict = st?.relevant ? `<span class="pill deal" title="${esc(by || "Sorted by Claude")}">${esc(dealLine(st))}${by ? " · corrected" : ""}</span>`
+    : st?.relevant === false ? `<span class="pill nodeal" title="${esc(by || "Claude sorted this as not about a deal")}">Not a deal${by ? " · corrected" : ""}</span>` : "";
+  // Corrections need migration 20261214000000 (the story then has a reviewed_at field, even when null).
+  const canReview = st && "reviewed_at" in st;
+  const review = !canReview ? ""
+    : `<button class="icon-btn review" title="Tell Claude it got this story wrong">${st.relevant === false ? "✓ It's a deal" : "✕ Not a deal"}</button>` +
+      (st.relevant ? `<button class="icon-btn review-type" title="Change the kind of deal">Change deal type</button>` : "") +
+      (st.reviewed_at ? `<button class="icon-btn unreview" title="Go back to Claude's verdict">Undo correction</button>` : "");
   const others = grouped() && st ? st.mention_count - 1 : 0;
   return `<li class="mention ${m.is_read ? "" : "unread"} ${st?.relevant === false ? "not-deal" : ""}" data-id="${m.id}" data-story="${st?.id ?? ""}">
     <div>
@@ -622,6 +633,7 @@ function mentionHtml(m) {
     <div class="m-actions">
       <button class="icon-btn star ${m.starred ? "on" : ""}" title="Star">${m.starred ? "★ Starred" : "☆ Star"}</button>
       <button class="icon-btn read">${m.is_read ? "Mark unread" : "Mark read"}</button>
+      ${review}
     </div>
   </li>`;
 }
@@ -639,6 +651,33 @@ function downloadCsv(name, cols, rows) {
   });
   a.click();
   URL.revokeObjectURL(a.href);
+}
+
+/**
+ * Correct Claude's verdict on a story. relevant: the answer the dialog starts on. Resolves to
+ * {relevant, deal_type, note} or null if cancelled.
+ */
+function reviewDialog(st, relevant) {
+  const dlg = $("#review-dialog"), form = $("#review-dialog-form");
+  const f = form.elements;
+  $("#review-headline").textContent = st?.headline ?? "";
+  $("#review-claude").textContent = !st ? "" : st.reviewed_at
+    ? `Already corrected by ${st.reviewed_by || "a team member"}.`
+    : st.relevant === true ? `Claude said: ${dealLine(st)}.` : st.relevant === false ? "Claude said: not a deal." : "Claude hasn't sorted this story yet.";
+  f.relevant.value = relevant ? "yes" : "no";
+  f.deal_type.value = st?.relevant && st.deal_type !== "none" ? st.deal_type : "other";
+  f.note.value = st?.review_note ?? "";
+  const sync = () => { $("#review-type-wrap").hidden = f.relevant.value !== "yes"; };
+  sync();
+  form.onchange = sync;
+  dlg.returnValue = "";
+  return new Promise((resolve) => {
+    dlg.addEventListener("close", () => resolve(dlg.returnValue === "save"
+      ? { relevant: f.relevant.value === "yes", deal_type: f.relevant.value === "yes" ? f.deal_type.value : "", note: f.note.value.trim() }
+      : null), { once: true });
+    dlg.showModal();
+    f.note.focus();
+  });
 }
 
 const setMention = async (id, patch) => must(await sb.from("mentions").update(patch).eq("id", id));
@@ -680,6 +719,18 @@ $("#mentions").addEventListener("click", guard(async (e) => {
     await setMention(id, { starred: on });
     btn.classList.toggle("on", on);
     btn.textContent = on ? "★ Starred" : "☆ Star";
+  } else if (e.target.closest(".review, .review-type")) {
+    const st = state.storyById.get(Number(li.dataset.story));
+    const typeOnly = Boolean(e.target.closest(".review-type"));
+    const v = await reviewDialog(st, typeOnly ? true : st?.relevant !== false ? false : true);
+    if (!v) return;
+    must(await sb.rpc("review_story", { p_id: Number(li.dataset.story), p_relevant: v.relevant, p_deal_type: v.deal_type, p_note: v.note }));
+    toast(`${v.relevant ? `Marked as ${DEAL_LABELS[v.deal_type] ?? "a deal"}` : "Marked as not a deal"}. Claude sees this correction when it sorts new stories.`);
+    await refreshDashboard();
+  } else if (e.target.closest(".unreview")) {
+    must(await sb.rpc("undo_story_review", { p_id: Number(li.dataset.story) }));
+    toast("Correction undone");
+    await refreshDashboard();
   } else if (e.target.closest(".read")) {
     const read = li.classList.contains("unread");
     await setRead(li, read);
@@ -851,8 +902,18 @@ let activityReady = true;
 const currentList = () => watch.lists.find((l) => String(l.id) === watch.listId) ?? null;
 const listName = (id) => watch.lists.find((l) => l.id === id)?.name ?? `list #${id}`;
 
+/** False when the database has no brief columns yet (migration 20261214000001 not pushed). */
+let briefReady = true;
+const LIST_COLS = "id, name, description, enabled, schedule_mode, interval_minutes, daily_times, timezone, email_to, last_email_at, watchlist_companies(keyword_id)";
+const BRIEF_COLS = "brief_enabled, brief_weekdays, brief_time, brief_timezone, brief_to, brief_last_sent_at, brief_status";
+
 async function loadWatchlists() {
-  watch.lists = must(await sb.from("watchlists").select("id, name, description, enabled, schedule_mode, interval_minutes, daily_times, timezone, email_to, last_email_at, watchlist_companies(keyword_id)").order("name"))
+  let res = await sb.from("watchlists").select(briefReady ? `${LIST_COLS}, ${BRIEF_COLS}` : LIST_COLS).order("name");
+  if (res.error?.code === "42703" && briefReady) {
+    briefReady = false;
+    res = await sb.from("watchlists").select(LIST_COLS).order("name");
+  }
+  watch.lists = must(res)
     .map((l) => ({ ...l, ids: new Set((l.watchlist_companies ?? []).map((c) => c.keyword_id)) }));
   if (watch.listId !== "all" && !currentList()) watch.listId = watch.lists[0] ? String(watch.lists[0].id) : "all";
   renderListPickers();
@@ -875,6 +936,7 @@ function renderListPickers() {
   fillFilterOptions();
   renderRunStatus();
   renderAutoForm();
+  renderBriefForm();
   $("#wl-run").textContent = l ? "Run this watchlist" : "Run everything";
   $("#wl-run").title = l ? `Collect mentions for the active companies on "${l.name}" only` : "Collect the companies on every active watchlist";
   $("#w-add-target").textContent = l ? `to "${l.name}"` : "";
@@ -1356,6 +1418,132 @@ $("#wl-send-now").addEventListener("click", guard(async () => {
     throw err;
   }
 }, "send the watchlist email"));
+
+// Per-list brief written by Claude: days, time, time zone and its own recipients.
+const brief = { listId: null };
+const WEEKDAY_NAMES = ["", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const parseEmails = (v) => [...new Set(v.split(/[,;\s]+/).map((e) => e.trim().toLowerCase()).filter(Boolean))];
+const weekdayBoxes = () => [...document.querySelectorAll("#wl-brief-form input[name=brief_weekdays]")];
+
+function renderBriefForm() {
+  const l = currentList();
+  $("#wl-brief").hidden = !l || !briefReady;
+  if (!l || !briefReady) return;
+  const f = $("#wl-brief-form").elements;
+  if (brief.listId !== l.id) { // a different list: load its saved values (keep edits while the same list is open)
+    brief.listId = l.id;
+    f.brief_enabled.checked = Boolean(l.brief_enabled);
+    const days = new Set(l.brief_weekdays ?? [1]);
+    for (const c of weekdayBoxes()) c.checked = days.has(Number(c.value));
+    f.brief_time.value = l.brief_time ?? "08:00";
+    const zones = Intl.supportedValuesOf?.("timeZone") ?? ["UTC", "America/Vancouver", "America/Toronto", "America/New_York", "Asia/Kolkata"];
+    const tz = !l.brief_enabled && (l.brief_timezone ?? "UTC") === "UTC" ? browserTz : l.brief_timezone;
+    $("#wl-brief-tz").innerHTML = [...new Set(["UTC", tz, browserTz, ...zones])]
+      .map((z) => `<option value="${esc(z)}">${esc(z.replace(/_/g, " "))}${z === browserTz ? " (this device)" : ""}</option>`).join("");
+    f.brief_timezone.value = tz;
+    f.brief_to.value = (l.brief_to ?? []).join(", ");
+  }
+  $("#wl-brief-name").textContent = `"${l.name}"`;
+  renderBriefNext();
+  $("#wl-brief-last").textContent = [
+    l.brief_last_sent_at ? `Last brief sent ${new Date(l.brief_last_sent_at).toLocaleString()} (${timeAgo(l.brief_last_sent_at)}).` : "No brief sent yet.",
+    l.brief_status && !l.brief_status.startsWith("Sent") ? `Last attempt: ${l.brief_status}` : "",
+  ].filter(Boolean).join(" ");
+}
+
+function briefDraft() {
+  const f = $("#wl-brief-form").elements;
+  return {
+    brief_enabled: f.brief_enabled.checked,
+    brief_weekdays: weekdayBoxes().filter((c) => c.checked).map((c) => Number(c.value)),
+    brief_time: f.brief_time.value,
+    brief_timezone: f.brief_timezone.value || "UTC",
+    brief_to: parseEmails(f.brief_to.value),
+  };
+}
+
+const isTime = (t) => /^([01]\d|2[0-3]):[0-5]\d$/.test(t);
+
+function renderBriefNext() {
+  const l = currentList();
+  if (!l || !briefReady) return;
+  const d = briefDraft();
+  const days = d.brief_weekdays.length === 7 ? "every day" : d.brief_weekdays.length
+    ? `every ${d.brief_weekdays.map((n) => WEEKDAY_NAMES[n]).join(", ").replace(/, ([^,]*)$/, " and $1")}` : "";
+  let text;
+  if (!d.brief_enabled) text = "Scheduled briefs are off. You can still send one now.";
+  else if (!days || !isTime(d.brief_time)) text = "Choose at least one day and a time.";
+  else {
+    const next = nextScheduledRun({ schedule_mode: "daily", daily_times: [d.brief_time], timezone: d.brief_timezone, weekdays: d.brief_weekdays },
+      l.brief_last_sent_at ? new Date(l.brief_last_sent_at) : null);
+    text = `Sends ${days} at ${d.brief_time} (${d.brief_timezone.replace(/_/g, " ")}).` +
+      (!l.enabled ? " This list is paused, so no brief is sent until you make it active."
+        : next ? ` Next brief ${next <= new Date() ? "within 5 minutes" : formatWhen(next)}.` : "");
+  }
+  $("#wl-brief-next").textContent = text;
+}
+
+async function saveBrief() {
+  const l = currentList();
+  if (!l) return null;
+  const d = briefDraft();
+  if (!isTime(d.brief_time)) throw new AppError("Choose a time for the brief, e.g. 08:00.");
+  if (!d.brief_weekdays.length) throw new AppError("Choose at least one day to send the brief.");
+  const bad = d.brief_to.find((x) => !isEmail(x));
+  if (bad) throw new AppError(`"${bad}" doesn't look like an email address.`);
+  if (d.brief_to.length > 50) throw new AppError("Up to 50 brief recipients per list.");
+  if (d.brief_enabled && !d.brief_to.length) throw new AppError("Add at least one recipient before turning the brief on.");
+  must(await sb.from("watchlists").update(d).eq("id", l.id));
+  Object.assign(l, d);
+  return l;
+}
+
+$("#wl-brief-form").addEventListener("input", renderBriefNext);
+$("#wl-brief-form").addEventListener("change", renderBriefNext);
+$("#wl-brief-copy").addEventListener("click", () => {
+  const f = $("#wl-brief-form").elements;
+  const emails = parseEmails($("#wl-auto-form").elements.email_to.value);
+  if (!emails.length) { toast("The email above has no recipients yet."); return; }
+  f.brief_to.value = [...new Set([...parseEmails(f.brief_to.value), ...emails])].join(", ");
+});
+
+$("#wl-brief-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const l = await saveBrief();
+  if (!l) return;
+  $("#wl-brief-form").elements.brief_to.value = l.brief_to.join(", ");
+  renderBriefForm();
+  $("#wl-brief-msg").textContent = "Saved.";
+  setTimeout(() => ($("#wl-brief-msg").textContent = ""), 2500);
+  if (l.brief_enabled && !(await sb.rpc("scheduler_status")).data?.job_active) {
+    toast("Saved. Note: the scheduler isn't running, so briefs won't go out on schedule; turn it on in Settings > Schedule.");
+  }
+}, "save the brief settings"));
+
+const briefToast = (r, test) => `${test ? "Test brief" : "Brief"} sent to ${r.to.length} recipient${r.to.length === 1 ? "" : "s"}: ` +
+  `${r.stories} stor${r.stories === 1 ? "y" : "ies"}, ${r.deals} deal${r.deals === 1 ? "" : "s"} (${r.period})` +
+  (r.ai || !r.stories ? "" : `. Claude's summary wasn't included: ${r.ai_error || "AI is off"}`);
+
+$("#wl-brief-test").addEventListener("click", guard(async () => {
+  const l = await saveBrief();
+  if (!l) return;
+  if (!l.brief_to.length) throw new AppError("Add at least one brief recipient first.");
+  toast("Claude is writing the test brief; this can take up to a minute.");
+  toast(briefToast(await invoke({ action: "send_brief", watchlist_id: l.id, test: true }), true));
+}, "send the test brief"));
+
+$("#wl-brief-now").addEventListener("click", guard(async () => {
+  const l = await saveBrief();
+  if (!l) return;
+  if (!l.brief_to.length) throw new AppError("Add at least one brief recipient first.");
+  if (!confirm(`Send the "${l.name}" brief now (stories since the last brief) to:\n\n${l.brief_to.join("\n")}`)) return;
+  toast("Claude is writing the brief; this can take up to a minute.");
+  const r = await invoke({ action: "send_brief", watchlist_id: l.id });
+  l.brief_last_sent_at = new Date().toISOString();
+  l.brief_status = "";
+  renderBriefForm();
+  toast(briefToast(r, false));
+}, "send the brief"));
 
 // Choose, create, rename, delete and run named watchlists.
 function chooseList(id) {
@@ -1866,6 +2054,7 @@ function dailySlots(s, now, from, to) {
   const out = [];
   for (let d = from; d <= to; d++) {
     const [y, m, day] = zonedDate(now, tz, d);
+    if (s.weekdays?.length && !s.weekdays.includes(new Date(Date.UTC(y, m - 1, day)).getUTCDay() || 7)) continue;
     for (const t of s.daily_times ?? []) { const [hh, mm] = t.split(":").map(Number); out.push(zonedToUtc(y, m, day, hh, mm, tz)); }
   }
   return out.sort((a, b) => a - b);
@@ -1880,7 +2069,7 @@ function nextScheduledRun(s, last, now = new Date()) {
     const passed = dailySlots(s, now, -1, 0).filter((t) => t <= now && now - t <= 6 * 3600_000);
     const latest = passed.at(-1);
     if (latest && (!last || last < latest)) return now;
-    return dailySlots(s, now, 0, 1).find((t) => t > now) ?? null;
+    return dailySlots(s, now, 0, 7).find((t) => t > now) ?? null;
   }
   return null;
 }

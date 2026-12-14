@@ -12,7 +12,8 @@ product name **REstack Forecaster**, font **Roboto Slab**.
 - `supabase/functions/_shared/` — dependency-free TypeScript shared by the functions (runs in Deno and in
   Node for tests): `collectors.ts` (channels), `runner.ts` (a run), `text.ts`, `feed.ts`, `schedule.ts`,
   `email.ts` (digest + Microsoft Graph), `log.ts`, `auth.ts`, `mcp.ts` (Claude connector protocol + tools),
-  `stories.ts` (grouping the same news into stories), `triage.ts` (Claude sorts stories; the SDK call is injected).
+  `stories.ts` (grouping the same news into stories), `triage.ts` (Claude sorts stories, learning from members'
+  corrections; the SDK call is injected), `brief.ts` (the per-watchlist brief Claude writes, and its email).
 - `supabase/functions/collect/` — Edge Function: runs, cron, email actions. Deployed `--no-verify-jwt`
   (checks the user JWT or the cron secret itself).
 - `supabase/functions/mcp/` — Edge Function: MCP connector for Claude (bearer API tokens, read-only tools).
