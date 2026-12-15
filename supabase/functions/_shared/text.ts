@@ -63,13 +63,39 @@ export function parseExcludes(exclude: string): string[] {
 
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// A run checks the same few hundred terms against thousands of texts. Building a pattern costs far more than
+// using it, and functions have a processing (CPU) limit, so each pattern is built once and kept.
+const patterns = new Map<string, RegExp>();
+function pattern(key: string, build: () => RegExp): RegExp {
+  let re = patterns.get(key);
+  if (!re) {
+    if (patterns.size >= 5_000) patterns.clear();
+    patterns.set(key, re = build());
+  }
+  return re;
+}
+
+let lowered = { text: "", lower: "" };
+/** False when a plain-letters term is certainly not in the text: much cheaper than running its pattern. */
+function mayContain(text: string, term: string): boolean {
+  const t = term.trim().replace(/^"|"$/g, "");
+  if (!/^[\x20-\x7e]+$/.test(t)) return true;
+  if (lowered.text !== text) lowered = { text, lower: text.toLowerCase() };
+  return lowered.lower.includes(t.toLowerCase());
+}
+
 /** Case-insensitive whole-word / phrase match. */
 export function containsTerm(text: string, term: string, plurals = false): boolean {
+  if (!text || !mayContain(text, term)) return false;
+  return pattern(`${plurals ? "p" : "t"}:${term}`, () => termPattern(term, plurals)).test(text || "");
+}
+
+function termPattern(term: string, plurals: boolean): RegExp {
   const t = term.trim().replace(/^"|"$/g, "");
-  if (!t) return false;
+  if (!t) return /(?!)/; // matches nothing
   // plurals: also accept the term followed by "s"/"es" (acquisition → acquisitions, merger → mergers).
   const tail = plurals && /\p{L}$/u.test(t) ? "(?:e?s)?" : "";
-  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(t)}${tail}(?![\\p{L}\\p{N}_])`, "iu").test(text || "");
+  return new RegExp(`(?<![\\p{L}\\p{N}_])${escapeRe(t)}${tail}(?![\\p{L}\\p{N}_])`, "iu");
 }
 
 export function isExcluded(text: string, excludes: string[]): boolean {
@@ -102,6 +128,26 @@ export function anyQuery(term: string | string[], anyOf: string[] = [], or = " O
   const who = names.length > 1 ? `(${names.map(phrase).join(or)})` : quoted(names[0] ?? "");
   const alts = anyOf.map((t) => t.trim()).filter(Boolean).map(phrase);
   return alts.length ? `${who} (${alts.join(or)})` : who;
+}
+
+/**
+ * The same search as anyQuery(), split into as many queries as it takes to keep each within `max` characters
+ * (GDELT refuses longer ones). Together they cover every name with every keyword.
+ */
+export function anyQueries(names: string[], anyOf: string[], max: number): string[] {
+  const chunk = (terms: string[], fits: (part: string[]) => boolean) => {
+    const parts: string[][] = [];
+    for (const t of terms.map((x) => x.trim()).filter(Boolean)) {
+      const last = parts.at(-1);
+      if (last && fits([...last, t])) last.push(t);
+      else parts.push([t]);
+    }
+    return parts;
+  };
+  return chunk(names, (n) => anyQuery(n).length <= max / 2).flatMap((who) => {
+    const parts = chunk(anyOf, (k) => anyQuery(who, k).length <= max);
+    return parts.length ? parts.map((k) => anyQuery(who, k)) : [anyQuery(who)];
+  });
 }
 
 /** A company's names: its main name, then its aliases, without blanks or duplicates (ignoring case). */
@@ -137,7 +183,7 @@ export function containsTicker(text: string, ticker: string): boolean {
   const t = (ticker ?? "").trim().toUpperCase();
   if (!t) return false;
   const e = escapeRe(t);
-  return new RegExp(`(?:\\$${e}|(?:${EXCHANGES})\\s*:\\s*${e}|\\(${e}\\))(?![A-Za-z0-9.])`).test(text || "");
+  return pattern(`$:${t}`, () => new RegExp(`(?:\\$${e}|(?:${EXCHANGES})\\s*:\\s*${e}|\\(${e}\\))(?![A-Za-z0-9.])`)).test(text || "");
 }
 
 export interface CompanyRef {

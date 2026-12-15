@@ -1,6 +1,6 @@
 // One collector per channel. Each turns a keyword into a list of Items.
-import { pageTitle, parseFeed } from "./feed.ts";
-import { anyQuery, type CompanyRef, digest, matchCompany, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
+import { type FeedEntry, pageTitle, parseFeed } from "./feed.ts";
+import { anyQueries, anyQuery, type CompanyRef, digest, matchCompany, quoted, snippetAround, stripHtml, toIso, truncate } from "./text.ts";
 
 export interface Item {
   url: string;
@@ -112,6 +112,8 @@ const bingNews: Collector = {
 // GDELT allows roughly one request every 5 seconds per client, so calls are chained.
 let gdeltChain: Promise<unknown> = Promise.resolve();
 let gdeltLast = 0;
+// GDELT accepts a query of this many characters; it refused one of 426 ("Your query was too short or too long").
+const GDELT_MAX_QUERY = 214;
 
 const gdelt: Collector = {
   key: "gdelt", label: "GDELT (global news)", category: "news", requires: [], serial: true,
@@ -120,9 +122,9 @@ const gdelt: Collector = {
   search(ctx, term, anyOf = [], names = [term]) {
     // GDELT rejects words shorter than 3 characters, so short aliases are left out of its query.
     const long = names.filter((n) => n.length >= 3);
-    const job = gdeltChain.then(async () => {
+    const ask = async (query: string): Promise<Item[]> => {
       const url = `https://api.gdeltproject.org/api/v2/doc/doc?${qs({
-        query: anyQuery(long.length ? long : [term], anyOf), mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
+        query, mode: "artlist", format: "json", maxrecords: "75", sort: "datedesc", timespan: "7d",
       })}`;
       for (let attempt = 0; ; attempt++) {
         const wait = 5500 - (Date.now() - gdeltLast);
@@ -148,6 +150,24 @@ const gdelt: Collector = {
           gdeltLast = Date.now();
         }
       }
+    };
+    const job = gdeltChain.then(async () => {
+      const found = new Map<string, Item>(); // by URL: an article can match more than one part
+      let answered = 0;
+      let failure: unknown;
+      for (const query of anyQueries(long.length ? long : [term], anyOf, GDELT_MAX_QUERY)) {
+        try {
+          for (const it of await ask(query)) if (!found.has(it.url)) found.set(it.url, it);
+          answered++;
+        } catch (err) {
+          failure = err;
+          break; // usually rate limiting: asking again at once would only make it worse
+        }
+      }
+      // Keep what the parts that worked found; GDELT looks back 7 days, so a later run picks up the rest.
+      if (failure && !answered) throw failure;
+      if (failure) console.warn(`GDELT: part of the search for "${term}" failed: ${(failure as Error)?.message ?? failure}`);
+      return [...found.values()];
     });
     gdeltChain = job.catch(() => undefined);
     return job;
@@ -329,12 +349,18 @@ export async function downloadFeed(ctx: Ctx, feed: Feed): Promise<string> {
   return (await get(ctx, feed.url)).text();
 }
 
+// A feed is matched against every company in turn: read it once, not once per company.
+let lastFeed: { body: string; entries: Array<{ e: FeedEntry; text: string }> } | null = null;
+function feedEntries(body: string) {
+  if (lastFeed?.body !== body) lastFeed = { body, entries: parseFeed(body).map((e) => ({ e, text: stripHtml(e.summary) })) };
+  return lastFeed.entries;
+}
+
 /** Items of a downloaded feed or page that name the company (any of its names, or its ticker). */
 export async function matchFeed(feed: Feed, body: string, company: string | CompanyRef): Promise<Item[]> {
   const co = typeof company === "string" ? { term: company } : company;
   if (feed.kind === "rss") {
-    return parseFeed(body)
-      .map((e) => ({ e, text: stripHtml(e.summary) }))
+    return feedEntries(body)
       .map((x) => ({ ...x, name: matchCompany(`${x.e.title} ${x.text}`, co) }))
       .filter((x) => x.name !== null)
       .map(({ e, text, name }) => ({

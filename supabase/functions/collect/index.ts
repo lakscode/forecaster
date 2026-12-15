@@ -21,7 +21,7 @@ import { isDue as scheduleDue, type Schedule } from "../_shared/schedule.ts";
 import { type Activity, buildDigest, digestEntries, emailConfig, sendMail, type StoryInfo } from "../_shared/email.ts";
 import { errorDetails, type LogEntry, Logger } from "../_shared/log.ts";
 import { briefInput, buildBriefEmail, periodLabel, writeBrief } from "../_shared/brief.ts";
-import { type MentionRow, runCollection, type Store } from "../_shared/runner.ts";
+import { type MentionRow, runCollection, SEARCH_GRACE_MS, type Store } from "../_shared/runner.ts";
 import { groupStories, type GroupItem } from "../_shared/stories.ts";
 import { type Classify, type ClaudeReply, TRIAGE_MODEL, triageStories } from "../_shared/triage.ts";
 
@@ -58,6 +58,9 @@ const BUDGET_MS = Number(Deno.env.get("RUN_BUDGET_SECONDS") ?? "120") * 1000;
 const TRIAGE_BUDGET_MS = Number(Deno.env.get("TRIAGE_BUDGET_SECONDS") ?? "45") * 1000;
 // The platform stops a function after this long (150 s on Supabase's free plan, 400 s on paid plans).
 const TIME_LIMIT_MS = Number(Deno.env.get("FUNCTION_TIME_LIMIT_SECONDS") ?? "150") * 1000;
+// Results one run reads before it leaves the remaining searches to the next run. Reading them takes processing
+// (CPU) time, which the platform also limits: a run of 107 searches per channel was stopped for it.
+const MAX_RESULTS = Number(Deno.env.get("RUN_MAX_RESULTS") ?? "2000");
 // Kept free at the end of a run for emailing the digest and saving the result.
 const RESERVE_MS = 25_000;
 
@@ -69,7 +72,9 @@ function runBudgets(startedAt: number, ai: boolean) {
   const usable = Math.max(30_000, TIME_LIMIT_MS - RESERVE_MS - (Date.now() - startedAt));
   const triage = ai ? Math.min(TRIAGE_BUDGET_MS, Math.floor(usable / 2)) : 0;
   return {
-    budgetMs: Math.min(BUDGET_MS, usable - triage),
+    maxResults: MAX_RESULTS,
+    // Searches may run over by the grace time; with sorting on, that comes out of sorting's share.
+    budgetMs: Math.min(BUDGET_MS, usable - Math.max(triage, SEARCH_GRACE_MS)),
     triageBudgetMs: triage,
     triageDeadline: Date.now() + usable,
   };
@@ -657,6 +662,7 @@ async function aiStatus(db: SupabaseClient): Promise<Response> {
 async function organize(db: SupabaseClient, log: Logger, body: Record<string, unknown>, userEmail?: string): Promise<Response> {
   const startedAt = Date.now();
   const days = Math.min(30, Math.max(1, Math.round(Number(body.days ?? 7)) || 7));
+  await markStaleRuns(db, log); // a run that died must not block sorting
   const { data: running } = await db.from("runs").select("id").eq("status", "running").limit(1);
   if (running?.length) return json({ error: "A collection run is in progress; it sorts its own stories. Try again when it finishes." }, 409);
   const classify = claudeClassifier();

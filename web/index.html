@@ -570,6 +570,7 @@
       <div class="card-head"><h3>AI sorting (Claude)</h3><span id="ai-state"></span></div>
       <p class="muted">After each run, the same news reported by several outlets is grouped into one story. Claude then reads each new story and says whether it is really about a deal for the company, what kind of deal, its stage, the amount and the other party. Stories that only mention a company in passing are hidden on the dashboard (untick <b>Hide non-deals</b> to see them) and left out of email digests.</p>
       <p class="muted" id="ai-detail"></p>
+      <div class="ai-progress" id="ai-progress" hidden><div id="ai-progress-text" role="status"></div><progress aria-labelledby="ai-progress-text"></progress></div>
       <div class="actions"><button class="btn" id="ai-organize" title="Group mentions from the last 7 days that have no story yet, and have Claude sort stories that are waiting">Sort the last 7 days now</button></div>
     </div>
     <div class="card">

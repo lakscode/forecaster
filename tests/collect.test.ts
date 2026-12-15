@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { catalogue, matchFeed, unwrapBing, type Ctx } from "../supabase/functions/_shared/collectors.ts";
 import { parseFeed } from "../supabase/functions/_shared/feed.ts";
 import { type MentionRow, runCollection, type Store, type Summary } from "../supabase/functions/_shared/runner.ts";
-import { containsTerm, isExcluded, parseExcludes, sentiment, stripHtml, toIso } from "../supabase/functions/_shared/text.ts";
+import { anyQueries, anyQuery, containsTerm, isExcluded, parseExcludes, sentiment, stripHtml, toIso } from "../supabase/functions/_shared/text.ts";
 
 test("containsTerm matches whole words and phrases", () => {
   assert.ok(containsTerm("We love REstack tools", "restack"));
@@ -190,6 +190,97 @@ test("runs rotate: searches checked longest ago go first, deferred ones lead the
   searched.length = 0;
   await runCollection(store, ctx, { runId: 12, concurrency: 1 });
   assert.deepEqual(searched.map((q) => q.replace(/"/g, "")), ["Delta", "Bravo", "Alpha", "Charlie"]);
+});
+
+test("a search that hangs is stopped after the grace time, deferred, and goes first next run", async () => {
+  const { Logger } = await import("../supabase/functions/_shared/log.ts");
+  const saved: string[] = [];
+  const log = new Logger(null, async (entries) => void saved.push(...entries.map((e) => e.message)));
+  const { store } = memoryStore(["hackernews"]);
+  store.keywords = async () => ["Alpha", "Bravo"].map((term, i) => ({ id: i + 1, term, exclude: "" }));
+  const checked: number[] = [];
+  store.markChecked = async (pairs) => void checked.push(...pairs.map((p) => p.keyword_id));
+  let aborted = false;
+  let answerLate = () => {};
+  let inserts = 0;
+  const insert = store.insertMentions;
+  store.insertMentions = async (rows) => { inserts++; return insert(rows); };
+  const empty = () => new Response(JSON.stringify({ hits: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+  // Alpha answers at once. Bravo ignores the abort and answers only after the run has finished.
+  const hangingFetch = ((input: string | URL | Request, init?: RequestInit) => {
+    if (String(input).includes("Alpha")) return Promise.resolve(empty());
+    init?.signal?.addEventListener("abort", () => (aborted = true));
+    return new Promise<Response>((r) => (answerLate = () => r(empty())));
+  }) as typeof fetch;
+
+  const origLog = console.log;
+  console.log = () => {};
+  try {
+    const began = Date.now();
+    const r = await runCollection(store, { fetch: hangingFetch, env: {}, userAgent: "test" }, { runId: 20, log, budgetMs: 30, graceMs: 30 });
+    assert.ok(Date.now() - began < 2_000, "the run does not wait for the hanging search");
+    assert.equal(r.status, "ok");
+    assert.equal(r.summary.hackernews.deferred, 1);
+    assert.equal(r.summary.hackernews.searches, 1);
+    assert.deepEqual(checked, [1], "the stopped search is not marked as checked");
+    assert.ok(aborted, "its request is aborted");
+    const before = inserts;
+    answerLate();
+    await new Promise((res) => setTimeout(res, 20));
+    assert.equal(inserts, before, "a late answer is dropped");
+    assert.ok(saved.some((m) => m.startsWith("Run finished")));
+  } finally {
+    console.log = origLog;
+  }
+});
+
+test("a run stops starting searches at its result limit and defers the rest", async () => {
+  const { store } = memoryStore(["hackernews"]);
+  store.keywords = async () => ["Alpha", "Bravo", "Charlie"].map((term, i) => ({ id: i + 1, term, exclude: "" }));
+  const checked: number[] = [];
+  store.markChecked = async (pairs) => void checked.push(...pairs.map((p) => p.keyword_id));
+  const hits = Array.from({ length: 5 }, (_, i) => ({ objectID: String(i), title: `Alpha Bravo Charlie ${i}`, url: `https://e.com/${i}`, created_at: "2026-12-09T10:00:00Z" }));
+  const fetch5 = (async () => new Response(JSON.stringify({ hits }), { status: 200, headers: { "Content-Type": "application/json" } })) as typeof fetch;
+  const r = await runCollection(store, { fetch: fetch5, env: {}, userAgent: "test" }, { runId: 30, concurrency: 1, maxResults: 8 });
+  assert.equal(r.summary.hackernews.searches, 2);
+  assert.equal(r.summary.hackernews.deferred, 1);
+  assert.deepEqual(checked, [1, 2]);
+  assert.equal(r.status, "ok");
+});
+
+test("anyQueries keeps each query within the limit and covers every name and keyword", () => {
+  const topics = ["acquisition", "merger", "funding round", "private equity", "conference", "keynote speaker", "award"];
+  const names = ["Brookfield", "Brookfield Asset Management", "Brookfield Properties"];
+  const qs = anyQueries(names, topics, 90);
+  assert.ok(qs.length > 1);
+  for (const q of qs) assert.ok(q.length <= 90, q);
+  const has = (q: string, t: string) => q.includes(t.includes(" ") ? `"${t}"` : t);
+  for (const n of names) for (const t of topics) assert.ok(qs.some((q) => has(q, n) && has(q, t)), `${n} + ${t}`);
+  assert.deepEqual(anyQueries(["Acme"], ["merger", "IPO"], 200), [anyQuery("Acme", ["merger", "IPO"])], "short searches are unchanged");
+  assert.deepEqual(anyQueries(["Acme"], [], 200), ["Acme"]);
+});
+
+test("logs are saved while a run is still going", async () => {
+  const { Logger } = await import("../supabase/functions/_shared/log.ts");
+  const saved: string[] = [];
+  const log = new Logger(null, async (entries) => void saved.push(...entries.map((e) => e.message)));
+  const origLog = console.log;
+  console.log = () => {};
+  try {
+    log.withRun(21).info("run", "Run requested");
+    const { store } = memoryStore(["hackernews"]);
+    let atSearch: string[] = [];
+    const ctx: Ctx = { env: {}, userAgent: "test", fetch: (async () => {
+      await new Promise((r) => setTimeout(r, 5_300)); // past one save interval
+      atSearch = [...saved];
+      return new Response(JSON.stringify({ hits: [] }), { status: 200, headers: { "Content-Type": "application/json" } });
+    }) as typeof fetch };
+    await runCollection(store, ctx, { runId: 21, log });
+    assert.equal(atSearch[0], "Run requested");
+    assert.ok(atSearch.some((m) => m.startsWith("Run started")), "saved before the search finished");
+  } finally {
+    console.log = origLog;
+  }
 });
 
 test("runCollection logs start, failures and finish, then flushes to the sink", async () => {

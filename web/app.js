@@ -224,7 +224,10 @@ const guard = (fn, context = "") => async (...args) => {
   }
 };
 
-window.addEventListener("error", (e) => showError(e.error ?? new Error(e.message), "run the dashboard"));
+window.addEventListener("error", (e) => {
+  if (e.message?.startsWith("ResizeObserver loop")) return; // harmless: the browser finishes the resize on the next frame
+  showError(e.error ?? new Error(e.message), "run the dashboard");
+});
 window.addEventListener("unhandledrejection", (e) => showError(e.reason, "complete a background task"));
 
 function timeAgo(iso) {
@@ -254,6 +257,9 @@ const state = {
   storyById: new Map(),
 };
 const isAdmin = () => state.role === "admin";
+const STALE_RUN_MS = 15 * 60_000; // same as markStaleRuns() in the collect function
+/** Still marked running long after any run could last: it died, and starting another run clears it. */
+const isDeadRun = (r) => r?.status === "running" && Date.now() - new Date(r.started_at).getTime() > STALE_RUN_MS;
 /** A–Z, ignoring case and accents, the same everywhere companies are listed. */
 const byName = (a, b) => a.localeCompare(b, undefined, { sensitivity: "base", numeric: true });
 
@@ -2297,23 +2303,154 @@ $("#claude-card").addEventListener("click", async (e) => {
 });
 
 // ------------------------------------------------------------------ AI sorting (Claude)
+const AI_MAX_AGE_DAYS = 30; // stories_to_triage() skips stories last seen longer ago than this
+const SORT_POLL_MS = 4000;
+const SORT_SILENT_MS = 4 * 60_000; // no progress for this long: the function was probably stopped
+
+const plural = (n, one, many) => `${fmt.format(n)} ${n === 1 ? one : many}`;
+const storiesN = (n) => plural(n, "story", "stories");
+
+/** Stories Claude can still sort, stories too old for it, and recent mentions not in a story yet. */
+async function aiCounts() {
+  const ago = (days) => new Date(Date.now() - days * 86_400_000).toISOString();
+  const pending = () => sb.from("stories").select("id", { count: "exact", head: true }).eq("triage_status", "pending");
+  const n = (q) => q.then((res) => must(res).count ?? 0);
+  const [waiting, old, ungrouped] = await Promise.all([
+    n(pending().gt("last_seen_at", ago(AI_MAX_AGE_DAYS))),
+    n(pending().lte("last_seen_at", ago(AI_MAX_AGE_DAYS))),
+    n(sb.from("mentions").select("id", { count: "exact", head: true }).is("story_id", null).gte("ts", ago(7))),
+  ]);
+  return { waiting, old, ungrouped };
+}
+
 async function loadAiStatus() {
-  const st = await invoke({ action: "ai_status" }).catch((err) => ({ error: err.message }));
+  const [st, counts] = await Promise.all([
+    invoke({ action: "ai_status" }).catch((err) => ({ error: err.message })),
+    aiCounts(),
+  ]);
   $("#ai-state").innerHTML = st.error ? `<span class="pill warn" title="${esc(st.error)}">Status unavailable</span>`
     : st.configured ? `<span class="pill ok">On · ${esc(st.model)}</span>`
     : `<span class="pill warn">Off</span>`;
-  $("#ai-detail").textContent = st.error ? "" : [
-    st.configured ? "" : "Stories are still grouped, but Claude doesn't sort them until an admin sets the ANTHROPIC_API_KEY function secret (see the README).",
-    st.pending ? `${fmt.format(st.pending)} stor${st.pending === 1 ? "y is" : "ies are"} waiting to be sorted; each run sorts what it has time for.` : "",
-    st.ungrouped_7d ? `${fmt.format(st.ungrouped_7d)} mention${st.ungrouped_7d === 1 ? "" : "s"} from the last 7 days ${st.ungrouped_7d === 1 ? "isn't" : "aren't"} grouped into a story yet.` : "",
+  $("#ai-detail").textContent = [
+    st.error || st.configured ? "" : "Stories are still grouped, but Claude doesn't sort them until an admin sets the ANTHROPIC_API_KEY function secret (see the README).",
+    counts.waiting ? `${storiesN(counts.waiting)} waiting to be sorted. Until then they still show on the dashboard and in email digests.` : "",
+    counts.ungrouped ? `${plural(counts.ungrouped, "mention", "mentions")} from the last 7 days not grouped into a story yet.` : "",
+    !counts.waiting && !counts.ungrouped ? "Everything is up to date." : "",
+    counts.old ? `${plural(counts.old, "older story was", "older stories were")} published more than ${AI_MAX_AGE_DAYS} days ago. Claude only sorts recent news, so ${counts.old === 1 ? "it stays" : "they stay"} unsorted.` : "",
     st.last_error ? `Last story Claude couldn't sort: ${st.last_error}` : "",
   ].filter(Boolean).join(" ");
 }
 
+/** Progress on the card. tone: "" (working), "ok", "warn". done/total fill the bar; without them it just moves. */
+function sortProgress(text, { tone = "", done = 0, total = 0 } = {}) {
+  const box = $("#ai-progress");
+  const bar = $("progress", box);
+  box.hidden = false;
+  box.className = `ai-progress ${tone}`;
+  if ($("#ai-progress-text").textContent !== text) $("#ai-progress-text").textContent = text; // announce changes only
+  bar.hidden = Boolean(tone);
+  if (done && total) { bar.max = total; bar.value = done; } else bar.removeAttribute("value");
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Retry a read a few times, so a brief network drop doesn't end the progress display. */
+async function patiently(fn) {
+  for (let i = 0; ; i++) {
+    try { return await fn(); } catch (err) {
+      if (i >= 3) throw err;
+      await sleep(SORT_POLL_MS);
+    }
+  }
+}
+const runningRun = () => patiently(async () =>
+  must(await sb.from("runs").select("id, started_at").eq("status", "running").limit(1))[0] ?? null);
+
+/** Wait for a collection run to finish. False if it looks dead: the collect function clears it when sorting starts. */
+async function waitForRun() {
+  for (let run; (run = await runningRun()); await sleep(SORT_POLL_MS)) {
+    if (isDeadRun({ ...run, status: "running" })) return false;
+    sortProgress(`Waiting for a collection run to finish (started ${timeAgo(run.started_at)}). Sorting starts by itself after that, so keep this page open.`);
+  }
+  return true;
+}
+
+/** Sort now, showing each step on the card. A run in progress is waited for, not reported as an error. */
+async function sortStories() {
+  const lastLog = () => patiently(async () =>
+    must(await sb.from("logs").select("id").order("id", { ascending: false }).limit(1))[0]?.id ?? 0);
+  let since, started;
+  while (!started) {
+    const dead = !(await waitForRun());
+    const blocked = () => sortProgress("The last collection run stopped without finishing and is blocking sorting. Press Run now at the top of the page: that clears it, and the new run also sorts stories.", { tone: "warn" });
+    const c = await patiently(aiCounts);
+    if (!c.waiting && !c.ungrouped) return sortProgress("Nothing left to sort: everything is up to date.", { tone: "ok" });
+    sortProgress("Starting…");
+    since = await lastLog();
+    try {
+      started = await invoke({ action: "organize", days: 7 });
+    } catch (err) {
+      if (err.details?.status !== 409) throw err;
+      if (dead) return blocked(); // a collect function deployed before it cleared dead runs itself
+      // 409: a run started in the meantime, so wait for it
+      await sleep(SORT_POLL_MS);
+    }
+  }
+
+  // The function saves its log entries in one go when it finishes; they carry no run id.
+  let total = 0, before = -1, changedAt = Date.now();
+  for (;;) {
+    const entries = await patiently(async () => must(await sb.from("logs").select("level, source, message, details")
+      .gt("id", since).is("run_id", null).in("source", ["ai", "stories"]).order("id")));
+    if (entries.length) return finishSort(started.ai, entries);
+    const { waiting } = await patiently(aiCounts);
+    if (waiting !== before) { before = waiting; changedAt = Date.now(); }
+    total = Math.max(total, waiting);
+    const done = total - waiting;
+    sortProgress(!started.ai || !total ? "Grouping mentions into stories…"
+      : done ? `Sorted ${fmt.format(done)} of ${storiesN(total)}…`
+      : `Claude is reading ${storiesN(total)}. The count moves in batches.`, { done, total });
+    if (Date.now() - changedAt > SORT_SILENT_MS) {
+      return sortProgress(`Sorting stopped before it finished${done ? `, after ${storiesN(done)}` : ""}. Click the button to continue.`, { tone: "warn" });
+    }
+    await sleep(SORT_POLL_MS);
+  }
+}
+
+function finishSort(ai, entries) {
+  const failure = entries.find((e) => e.level === "error");
+  const r = entries.findLast((e) => e.source === "ai" && typeof e.details?.sorted === "number")?.details;
+  if (failure) return sortProgress("Sorting ran into a problem and stopped. Try again; if it keeps happening, an admin can check the Logs tab.", { tone: "warn" });
+  if (!ai) return sortProgress("Mentions are grouped into stories. Claude sorting is off, so they weren't sorted.", { tone: "warn" });
+  if (!r) return sortProgress("Done. There were no stories for Claude to sort.", { tone: "ok" });
+  const text = [
+    `Claude sorted ${storiesN(r.sorted)}: ${plural(r.deals, "deal", "deals")}, ${plural(r.sorted - r.deals, "non-deal", "non-deals")}.`,
+    r.failed ? `${storiesN(r.failed)} couldn't be sorted. The reason is on the Logs tab.` : "",
+    r.left ? `${storiesN(r.left)} left because time ran out. Click the button to continue.` : "",
+  ].filter(Boolean).join(" ");
+  sortProgress(text, { tone: r.failed || r.left ? "warn" : "ok" });
+}
+
+let sorting = false;
 $("#ai-organize").addEventListener("click", guard(async () => {
-  const r = await invoke({ action: "organize", days: 7 });
-  toast(r.ai ? "Sorting started. Stories update over the next few minutes; progress is on the Logs tab."
-    : "Grouping started. Claude sorting is off, so stories are grouped but not sorted.");
+  if (sorting) return;
+  sorting = true;
+  const btn = $("#ai-organize");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "Sorting…";
+  $("#ai-detail").hidden = true; // the progress line replaces the counts while sorting
+  sortProgress("Checking what needs sorting…");
+  // Not awaited: this can take minutes, and guard() would show the whole page as busy until it ends.
+  sortStories().catch((err) => {
+    console.error("[Forecaster] Sorting stories failed:", err);
+    sortProgress(`Couldn't sort the stories. ${err.message}`, { tone: "warn" });
+  }).finally(async () => {
+    await loadAiStatus().catch((err) => console.warn("[Forecaster] Could not refresh the AI sorting status", err));
+    $("#ai-detail").hidden = false;
+    btn.disabled = false;
+    btn.textContent = label;
+    sorting = false;
+  });
 }, "sort recent stories"));
 
 // ------------------------------------------------------------------ email (Microsoft 365)
@@ -2658,8 +2795,8 @@ function renderRuns() {
     const details = Object.entries(r.summary || {}).map(([k, v]) =>
       `${esc(k === "_run" ? "Run" : sourceLabel(k))}: ${v.new} new${v.deferred ? ` <span class="muted" title="Didn't fit in this run's time budget; these go first next run">(${v.deferred} deferred)</span>` : ""}${v.errors.length ? ` <span class="pill err" title="${esc(v.errors.join("\n"))}">${esc(v.errors[0])}${v.errors.length > 1 ? ` +${v.errors.length - 1}` : ""}</span>` : ""}`).join(" · ");
     return `<tr><td title="${esc(r.started_at)}">${new Date(r.started_at).toLocaleString()}</td><td>${esc(r.trigger)}${r.requested_by ? `<div class="muted small">for ${esc(r.requested_by)}</div>` : ""}${r.watchlist_id ? `<div class="muted small">${esc(listName(r.watchlist_id))}</div>` : ""}${r.email_status ? `<div class="muted small" title="Email">✉ ${esc(r.email_status)}</div>` : ""}</td>
-      <td><span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span></td>
-      <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${details}</td>
+      <td>${isDeadRun(r) ? `<span class="pill err">stopped</span>` : `<span class="pill ${cls[r.status] ?? ""}">${esc(r.status)}</span>`}</td>
+      <td class="num">${fmt.format(r.new_mentions)}</td><td class="errs">${isDeadRun(r) ? "Stopped without finishing. Press Run now to start a new run." : details}</td>
       <td><button class="link" data-run-logs="${r.id}">Logs</button></td></tr>`;
   }).join("") || `<tr><td colspan="6" class="empty">No runs yet.</td></tr>`;
 }
@@ -2699,6 +2836,13 @@ function openLogs({ run = "", level = "" } = {}) {
   $$(".tab").find((t) => t.dataset.view === "logs").click();
 }
 
+function emptyLogsText() {
+  const run = state.runs.find((r) => String(r.id) === $("#log-run").value);
+  if (isDeadRun(run)) return "This run stopped before it could save its logs. Press Run now to start a new run.";
+  if (run?.status === "running") return "This run is still searching. Its logs appear here once the searches finish.";
+  return "No log entries match. Logs appear after the first collection run.";
+}
+
 async function loadLogs(append) {
   logOffset = append ? logOffset + LOG_PAGE : 0;
   let q = sb.from("logs").select("*").order("id", { ascending: false }).range(logOffset, logOffset + LOG_PAGE - 1);
@@ -2721,7 +2865,7 @@ async function loadLogs(append) {
     </tr>
     <tr class="log-details" data-for="${l.id}" hidden><td colspan="5"><pre>${esc(JSON.stringify(l.details, null, 2))}</pre></td></tr>`).join("");
   const list = $("#log-list");
-  list.innerHTML = append ? list.innerHTML + html : (html || `<tr><td colspan="5" class="empty">No log entries match. Logs appear after the first collection run.</td></tr>`);
+  list.innerHTML = append ? list.innerHTML + html : (html || `<tr><td colspan="5" class="empty">${emptyLogsText()}</td></tr>`);
   $("#log-more").hidden = rows.length < LOG_PAGE;
   const runSel = $("#log-run"), current = runSel.value;
   runSel.innerHTML = `<option value="">All runs</option>` + state.runs.map((r) =>
@@ -2743,7 +2887,8 @@ $("#log-more").addEventListener("click", guard(() => loadLogs(true), "load more 
 let wasRunning = false;
 function renderRunStatus() {
   const last = state.runs[0];
-  const running = last?.status === "running";
+  const dead = isDeadRun(last);
+  const running = last?.status === "running" && !dead;
   const btn = $("#run-now");
   btn.disabled = running;
   // The Events tab has its own Run button; it follows the same run.
@@ -2756,10 +2901,11 @@ function renderRunStatus() {
   const nextAt = state.settings ? nextScheduledRun(state.settings, last ? new Date(last.started_at) : null) : null;
   const next = !nextAt ? "auto-run off" : nextAt <= new Date() ? "next run within 5 min" : `next ${formatWhen(nextAt)}`;
   $("#run-status").textContent = running ? "" :
-    [last ? `Last run ${timeAgo(last.started_at)}${last.new_mentions ? ` · ${last.new_mentions} new` : ""}` : "", next].filter(Boolean).join(" · ");
+    [dead ? `Last run stopped without finishing (${timeAgo(last.started_at)})` : last ? `Last run ${timeAgo(last.started_at)}${last.new_mentions ? ` · ${last.new_mentions} new` : ""}` : "", next].filter(Boolean).join(" · ");
   renderRunAlert();
   if (wasRunning && !running && last) {
-    if (last.status === "ok") toast(`Run finished: ${last.new_mentions} new mention(s)`);
+    if (dead) showError(new AppError("The run stopped without finishing. Anything it had already found is kept. Press Run now to start a new one.", { run_id: last.id }), "complete the collection run");
+    else if (last.status === "ok") toast(`Run finished: ${last.new_mentions} new mention(s)`);
     else showError(new AppError(`The run finished with status "${last.status}" and ${last.new_mentions} new mention(s). Open the Logs tab for details.`,
       { run_id: last.id, summary: last.summary }), "complete the collection run");
     refreshActiveView();

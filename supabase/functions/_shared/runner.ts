@@ -107,18 +107,11 @@ function errMessage(err: unknown): string {
   return String(err);
 }
 
-/** Small promise pool: at most `limit` tasks at once; tasks not started before the deadline are skipped. */
-async function pool(tasks: Array<() => Promise<void>>, limit: number, deadline: number, onSkip: (i: number) => void) {
+/** Small promise pool: at most `limit` tasks at once; none is started once full() says so. */
+async function pool(tasks: Array<() => Promise<void>>, limit: number, full: () => boolean) {
   let next = 0;
   const worker = async () => {
-    while (next < tasks.length) {
-      const i = next++;
-      if (Date.now() > deadline) {
-        onSkip(i);
-        continue;
-      }
-      await tasks[i]();
-    }
+    while (next < tasks.length && !full()) await tasks[next++]();
   };
   await Promise.all(Array.from({ length: Math.min(limit, tasks.length) }, worker));
 }
@@ -126,11 +119,19 @@ async function pool(tasks: Array<() => Promise<void>>, limit: number, deadline: 
 /** Below this, a Claude request would likely be cut off by the function's time limit. */
 export const MIN_TRIAGE_MS = 15_000;
 
+/** How long searches already going when the budget ends may take to finish before they are stopped. */
+export const SEARCH_GRACE_MS = 10_000;
+/** Logs are saved this often during a run, so a run that is cut off still shows how far it got. */
+const LOG_FLUSH_MS = 5_000;
+
 export interface RunOptions {
   runId: number;
   keywordId?: number | null;
   watchlistId?: number | null;
   budgetMs?: number;
+  graceMs?: number;
+  /** Start no more searches after this many results: reading them uses the function's processing (CPU) limit. */
+  maxResults?: number;
   concurrency?: number;
   log?: Logger;
   /** Sends a request to Claude; when set (and the store supports it), new stories are sorted after collecting. */
@@ -162,6 +163,23 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
   };
   let status = "ok";
 
+  // Save logs from the start and then every few seconds, one save at a time.
+  let flushing = log.flush();
+  const flushTimer = setInterval(() => { flushing = flushing.then(() => log.flush()); }, LOG_FLUSH_MS);
+
+  // Set when the time for searching is over. Searches still going are aborted, and anything they return late
+  // is dropped: they count as deferred, so they go first in the next run.
+  const stop = new AbortController();
+  const searchCtx: Ctx = {
+    ...ctx,
+    fetch: ((input: string | URL | Request, init: RequestInit = {}) => {
+      if (stop.signal.aborted) return Promise.reject(new Error("The run's time for searching is over"));
+      return ctx.fetch(input, { ...init, signal: init.signal ? AbortSignal.any([init.signal, stop.signal]) : stop.signal });
+    }) as typeof fetch,
+  };
+  const saving = new Set<Promise<void>>();
+  let results = 0;
+
   try {
     const [found, enabled, topics] = await Promise.all([
       store.keywords(opts.keywordId, opts.watchlistId), store.enabledSources(), store.topics ? store.topics() : undefined,
@@ -187,7 +205,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
       log.warn("run", "No active keywords on the Keywords tab: nothing to collect (company results are kept only when they contain a keyword)");
     } else if (!keywords.length) log.warn("run", "No active companies to collect");
 
-    const store_ = async (kw: Keyword, col: Collector, items: Item[], label = col.key) => {
+    const save = async (kw: Keyword, col: Collector, items: Item[], label: string) => {
       const rows = toRows(kw, col.key, items, col.filterLocally ?? false, topics);
       try {
         const added = await store.insertMentions(rows);
@@ -198,6 +216,14 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
         record(col.key, 0, `Saving failed: ${errMessage(err)}`);
         log.error(label, `Could not save mentions for "${kw.term}"`, { keyword: kw.term, rows: rows.length, ...errorDetails(err) });
       }
+    };
+
+    const store_ = async (kw: Keyword, col: Collector, items: Item[], label = col.key) => {
+      if (stop.signal.aborted) return;
+      results += items.length;
+      const job = save(kw, col, items, label);
+      saving.add(job);
+      await job.finally(() => saving.delete(job));
     };
 
     // A watchlist can hold more searches than one run's budget allows, so runs rotate: searches checked
@@ -212,7 +238,7 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
 
     // Rate-limited channels (GDELT) queue internally; in the shared pool their waiting calls would hold
     // worker slots and stall every other channel, so they run in a lane of their own.
-    type Task = { run: () => Promise<void>; label: string; last: number };
+    type Task = { run: () => Promise<void>; label: string; last: number; done?: boolean };
     const tasks: Task[] = [];
     const serialTasks: Task[] = [];
     for (const col of active) {
@@ -223,9 +249,11 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
           tasks.push({ label: "web", last: -Infinity, run: async () => {
             let body: string;
             try {
-              body = await downloadFeed(ctx, feed);
+              body = await downloadFeed(searchCtx, feed);
+              if (stop.signal.aborted) return;
               attempt("web");
             } catch (err) {
+              if (stop.signal.aborted) return;
               attempt("web", true);
               record("web", 0, `${feed.name}: ${errMessage(err)}`);
               log.warn("web", `Could not download "${feed.name}"`, { feed: feed.url, ...errorDetails(err) });
@@ -238,12 +266,15 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
         const lane = col.serial ? serialTasks : tasks;
         for (const kw of keywords) {
           lane.push({ label: col.key, last: lastChecks.get(`${kw.id}:${col.key}`) ?? -Infinity, run: async () => {
-            checked.push({ keyword_id: kw.id, source: col.key });
             let items: Item[];
             try {
-              items = await col.search(ctx, kw.term, topicTerms, companyNames(kw.term, kw.aliases));
+              items = await col.search(searchCtx, kw.term, topicTerms, companyNames(kw.term, kw.aliases));
+              if (stop.signal.aborted) return; // not marked as checked, so it goes first next time
+              checked.push({ keyword_id: kw.id, source: col.key });
               attempt(col.key);
             } catch (err) {
+              if (stop.signal.aborted) return;
+              checked.push({ keyword_id: kw.id, source: col.key });
               attempt(col.key, true);
               record(col.key, 0, errMessage(err)); // one failing source must not stop the run
               log.warn(col.key, `Search failed for "${kw.term}": ${errMessage(err)}`, { keyword: kw.term, ...errorDetails(err) });
@@ -260,19 +291,32 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     serialTasks.sort(byAge);
 
     const deadline = Date.now() + (opts.budgetMs ?? 120_000);
-    let deferred = 0;
-    const defer = (lane: Task[]) => (i: number) => {
-      deferred++;
-      const s = (summary[lane[i].label] ??= { new: 0, errors: [] });
-      s.deferred = (s.deferred ?? 0) + 1;
-    };
-    await Promise.all([
-      pool(tasks.map((t) => t.run), opts.concurrency ?? 6, deadline, defer(tasks)),
-      pool(serialTasks.map((t) => t.run), 1, deadline, defer(serialTasks)),
+    const runnable = (lane: Task[]) => lane.map((t) => async () => {
+      await t.run();
+      if (!stop.signal.aborted) t.done = true;
+    });
+    // One slow search (GDELT can wait and retry for nearly two minutes) must not hold up the whole run:
+    // the platform would stop the function before the run's result is saved. The rate-limited lane makes only
+    // a few searches per run, so the result limit doesn't apply to it.
+    const maxResults = opts.maxResults ?? Infinity;
+    const late = () => Date.now() > deadline;
+    const full = () => late() || results >= maxResults;
+    let cutoff: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all([pool(runnable(tasks), opts.concurrency ?? 6, full), pool(runnable(serialTasks), 1, late)]),
+      new Promise((r) => (cutoff = setTimeout(r, Math.max(0, deadline + (opts.graceMs ?? SEARCH_GRACE_MS) - Date.now())))),
     ]);
-    if (deferred) {
-      log.info("run", `${deferred} search(es) deferred to the next run (time budget reached); they go first next time`, {
-        budget_ms: opts.budgetMs ?? 120_000, deferred,
+    clearTimeout(cutoff);
+    stop.abort();
+    await Promise.all(saving); // results being saved right now still count
+    const unfinished = [...tasks, ...serialTasks].filter((t) => !t.done);
+    for (const t of unfinished) {
+      const s = (summary[t.label] ??= { new: 0, errors: [] });
+      s.deferred = (s.deferred ?? 0) + 1;
+    }
+    if (unfinished.length) {
+      log.info("run", `${unfinished.length} search(es) deferred to the next run (${results >= maxResults ? "this run's size limit" : "time budget"} reached); they go first next time`, {
+        budget_ms: opts.budgetMs ?? 120_000, max_results: opts.maxResults, results, deferred: unfinished.length,
       });
     }
     if (checked.length && store.markChecked) {
@@ -315,6 +359,8 @@ export async function runCollection(store: Store, ctx: Ctx, opts: RunOptions) {
     summary._run = { new: 0, errors: [errMessage(err)] };
     log.error("run", `Run failed: ${errMessage(err)}`, errorDetails(err));
   }
+  clearInterval(flushTimer);
+  await flushing;
   const finish = { status, new_mentions: newRows.length, duration_ms: Date.now() - started };
   if (status === "ok") log.info("run", `Run finished: ${newRows.length} new mention(s)`, { ...finish, summary });
   else log.warn("run", `Run finished with status ${status}: ${newRows.length} new mention(s)`, { ...finish, summary });
