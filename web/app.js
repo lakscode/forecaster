@@ -1826,14 +1826,14 @@ async function loadEvents() {
   $("#ev-setup").hidden = eventsReady;
   $("#ev-recheck").disabled = false;
   for (const id of ["#ev-form button", "#ev-export"]) $(id).disabled = !eventsReady;
+  ev.terms = terms ?? [];
+  fillEventFilters(); // watchlists and companies are listed even before the event setup is applied
   if (!terms) {
     $("#ev-list").innerHTML = `<li class="empty">Event tracking isn't set up yet.</li>`;
     $("#ev-companies").innerHTML = $("#ev-terms").innerHTML = "";
     $("#ev-more").hidden = true;
     return;
   }
-  ev.terms = terms;
-  fillEventFilters();
   await Promise.all([loadEventSummary(), loadEventList(false), renderEventTerms()]);
 }
 const refreshEvents = () => Promise.all([loadEventSummary(), loadEventList(false)]);
@@ -2746,6 +2746,10 @@ function renderRunStatus() {
   const running = last?.status === "running";
   const btn = $("#run-now");
   btn.disabled = running;
+  // The Events tab has its own Run button; it follows the same run.
+  const evRun = $("#ev-run");
+  evRun.disabled = running || !eventsReady;
+  evRun.textContent = running ? "Collecting…" : "Run now";
   const l = currentList();
   btn.textContent = running ? "Collecting…" : l ? "Run watchlist" : "Run now";
   btn.title = l ? `Collect only the companies on "${l.name}"` : "Collect the companies on active watchlists (stories that also contain one of your keywords)";
@@ -2778,6 +2782,15 @@ async function startRun(keywordId, watchlistId) {
   await loadRuns();
 }
 $("#run-now").addEventListener("click", guard(() => startRun(null, currentList()?.id), "start a collection run"));
+// Events tab: runs the watchlist picked there ("All watchlists" runs every active list).
+$("#ev-run").addEventListener("click", guard(async () => {
+  const id = Number($("#ev-watchlist").value);
+  if (!eventsReady) throw new AppError("Event tracking isn't set up in the database yet, so a run can't collect event stories. Follow the steps in the yellow notice above, click Check again, then run.");
+  const enabled = ev.terms.filter((t) => t.enabled).length;
+  if (!enabled) throw new AppError("All event terms are switched off, so a run won't find event stories. Switch on at least one term under Event terms, then run again.");
+  await startRun(null, Number.isFinite(id) && id > 0 ? id : null);
+  toast(`Collecting… Event stories appear here when the run finishes (${enabled} event term${enabled === 1 ? "" : "s"} on).`);
+}, "start a collection run"));
 
 // ------------------------------------------------------------------ boot
 async function boot() {
