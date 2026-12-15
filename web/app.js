@@ -415,7 +415,7 @@ async function onSession(session) {
 $$(".tab").forEach((b) => b.addEventListener("click", () => {
   $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
-  const loaders = { dashboard: refreshDashboard, watchlist: loadWatchlist, keywords: loadKeywords, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
+  const loaders = { dashboard: refreshDashboard, watchlist: loadWatchlist, keywords: loadKeywords, events: loadEvents, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
   guard(loaders[b.dataset.view], `load the ${b.textContent} tab`)();
 }));
 
@@ -1668,10 +1668,11 @@ $("#wl-run").addEventListener("click", guard(async () => {
 
 // ------------------------------------------------------------------ keywords
 async function loadKeywords() {
-  const [topics] = await Promise.all([
+  const [all] = await Promise.all([
     sb.from("keywords").select("*").eq("kind", "topic").order("term").then(must),
     reloadKeywordList(),
   ]);
+  const topics = all.filter((k) => k.topic_group !== "event"); // event terms are on the Events tab
   // Company mentions that contain each keyword (mentions.matched).
   const counts = await Promise.all(topics.map((k) =>
     sb.from("mentions").select("id", { count: "exact", head: true }).contains("matched", [k.term])
@@ -1717,6 +1718,257 @@ $("#kw-list").addEventListener("click", guard(async (e) => {
     await loadKeywords();
   }
 }, "update the keyword"));
+
+// ------------------------------------------------------------------ events & conferences
+// Event terms are topic keywords with topic_group 'event'. Runs collect them like deal keywords (a story must
+// name a company and contain an active keyword); this tab lists the company mentions that matched one.
+// eventsReady turns false when the database has no topic_group yet (migration 20261215000000 not pushed).
+let eventsReady = true;
+const ev = { days: 90, offset: 0, pageSize: 50, terms: [], lastDay: null, rows: [] };
+
+/** A Postgres array literal element, so terms with spaces or quotes survive the matched-keyword filters. */
+const pgItem = (t) => `"${String(t).replace(/[\\"]/g, (c) => "\\" + c)}"`;
+
+/** All event terms (active or not); null when the database isn't set up for them. */
+async function fetchEventTerms() {
+  if (!eventsReady) return null;
+  const res = await sb.from("keywords").select("id, term, exclude, enabled")
+    .eq("kind", "topic").eq("topic_group", "event").order("term");
+  if (res.error?.code === "42703") { // no such column
+    eventsReady = false;
+    console.warn("[Forecaster] Event terms aren't in the database yet.", res.error.message);
+    return null;
+  }
+  return must(res);
+}
+
+/** Mentions matching the Events tab filters, or null when the filters can match nothing. */
+function eventQuery(select, opts) {
+  const term = $("#ev-term").value;
+  const terms = term ? [term] : ev.terms.map((t) => t.term);
+  if (!terms.length) return null;
+  let q = sb.from("mentions").select(select, opts).overlaps("matched", terms.map(pgItem));
+  const company = $("#ev-company").value;
+  const list = watch.lists.find((l) => String(l.id) === $("#ev-watchlist").value);
+  if (company) q = q.eq("keyword_id", Number(company));
+  else if (list) {
+    if (!list.ids.size) return null;
+    q = q.in("keyword_id", [...list.ids]);
+  }
+  const since = new Date(Date.now() - ev.days * 864e5);
+  return q.gte("ts", since.toISOString());
+}
+
+/** Every matching mention (up to `cap`), fetched in pages because the API returns at most 1000 rows a call. */
+async function fetchAllEvents(select, cap = 10000) {
+  const out = [];
+  for (let from = 0; from < cap; from += 1000) {
+    const q = eventQuery(select);
+    if (!q) return out;
+    const rows = must(await q.order("ts", { ascending: false }).order("id", { ascending: false }).range(from, from + 999));
+    out.push(...rows);
+    if (rows.length < 1000) break;
+  }
+  return out;
+}
+
+function fillEventFilters() {
+  const wl = $("#ev-watchlist"), co = $("#ev-company"), tm = $("#ev-term");
+  const wv = wl.dataset.filled ? wl.value : watch.listId ?? "all", cv = co.value, tv = tm.value;
+  wl.innerHTML = `<option value="all">All watchlists</option>` + watch.lists.map((l) => `<option value="${l.id}">${esc(l.name)}</option>`).join("");
+  wl.value = watch.lists.some((l) => String(l.id) === wv) ? wv : "all";
+  wl.dataset.filled = "1";
+  const list = watch.lists.find((l) => String(l.id) === wl.value);
+  co.innerHTML = `<option value="">All companies</option>` + state.keywords
+    .filter((k) => k.kind === "company" && (!list || list.ids.has(k.id)))
+    .sort((a, b) => byName(a.term, b.term)).map((k) => `<option value="${k.id}">${esc(k.term)}</option>`).join("");
+  co.value = [...co.options].some((o) => o.value === cv) ? cv : "";
+  tm.innerHTML = `<option value="">Any event term</option>` + ev.terms.map((t) => `<option value="${esc(t.term)}">${esc(t.term)}${t.enabled ? "" : " (paused)"}</option>`).join("");
+  tm.value = ev.terms.some((t) => t.term === tv) ? tv : "";
+}
+
+async function loadEvents() {
+  const terms = await fetchEventTerms();
+  $("#ev-setup").hidden = eventsReady;
+  for (const id of ["#ev-form button", "#ev-export"]) $(id).disabled = !eventsReady;
+  if (!terms) {
+    $("#ev-list").innerHTML = `<li class="empty">Event tracking isn't set up yet.</li>`;
+    $("#ev-companies").innerHTML = $("#ev-terms").innerHTML = "";
+    $("#ev-more").hidden = true;
+    return;
+  }
+  ev.terms = terms;
+  fillEventFilters();
+  await Promise.all([loadEventSummary(), loadEventList(false), renderEventTerms()]);
+}
+const refreshEvents = () => Promise.all([loadEventSummary(), loadEventList(false)]);
+
+async function loadEventSummary() {
+  const rows = await fetchAllEvents("keyword_id, matched, ts");
+  const eventTerms = new Set(ev.terms.map((t) => t.term.toLowerCase()));
+  const byCompany = new Map(), byTerm = new Map();
+  const weekAgo = Date.now() - 7 * 864e5;
+  let week = 0;
+  for (const m of rows) {
+    if (new Date(m.ts).getTime() >= weekAgo) week++;
+    const c = byCompany.get(m.keyword_id) ?? { n: 0, latest: m.ts, terms: new Map() };
+    c.n++;
+    if (m.ts > c.latest) c.latest = m.ts;
+    for (const t of m.matched ?? []) {
+      if (!eventTerms.has(t.toLowerCase())) continue;
+      c.terms.set(t, (c.terms.get(t) ?? 0) + 1);
+      byTerm.set(t, (byTerm.get(t) ?? 0) + 1);
+    }
+    byCompany.set(m.keyword_id, c);
+  }
+  const topTerm = [...byTerm].sort((a, b) => b[1] - a[1])[0];
+  $("#ev-t-total").textContent = fmt.format(rows.length);
+  $("#ev-t-companies").textContent = fmt.format(byCompany.size);
+  $("#ev-t-term").textContent = topTerm ? `${topTerm[0]} (${fmt.format(topTerm[1])})` : "–";
+  $("#ev-t-week").textContent = fmt.format(week);
+  const companies = [...byCompany].sort((a, b) => b[1].n - a[1].n || (b[1].latest > a[1].latest ? 1 : -1));
+  $("#ev-companies").innerHTML = companies.map(([id, c]) => `
+    <tr data-id="${id}">
+      <td><button type="button" class="link ev-pick" title="Show only this company's event stories">${esc(keywordById(id)?.term ?? `Company #${id}`)}</button></td>
+      <td class="num">${fmt.format(c.n)}</td>
+      <td>${[...c.terms].sort((a, b) => b[1] - a[1]).map(([t, n]) => `<span class="pill match">${esc(t)} · ${fmt.format(n)}</span>`).join(" ")}</td>
+      <td title="${esc(c.latest)}">${timeAgo(c.latest)}</td>
+    </tr>`).join("") || `<tr><td colspan="4" class="empty">No event stories in this period. ${ev.terms.some((t) => t.enabled) ? "New terms are collected from the next run." : "Turn on at least one event term below."}</td></tr>`;
+}
+
+async function loadEventList(append) {
+  if (!append) { ev.offset = 0; ev.lastDay = null; }
+  const q = eventQuery("id, title, url, snippet, source, source_name, author, ts, starred, matched, keyword_id, keywords(term)", { count: "exact" });
+  const { data: items, count } = q
+    ? must(await q.order("ts", { ascending: false }).order("id", { ascending: false }).range(ev.offset, ev.offset + ev.pageSize - 1))
+    : { data: [], count: 0 };
+  const eventTerms = new Set(ev.terms.map((t) => t.term.toLowerCase()));
+  const html = items.map((m) => {
+    const day = dayKey(m.ts);
+    const head = day !== ev.lastDay ? `<li class="day-head">${esc(dayLabel(m.ts))}</li>` : "";
+    ev.lastDay = day;
+    const href = /^https?:\/\//.test(m.url) ? m.url : "#";
+    const terms = (m.matched ?? []).filter((t) => eventTerms.has(t.toLowerCase()));
+    return head + `<li class="mention" data-id="${m.id}">
+      <div>
+        <a class="m-title" href="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(m.title)}</a>
+        <div class="m-meta">
+          <span class="pill kw">${esc(m.keywords?.term)}</span>
+          ${terms.map((t) => `<span class="pill match" title="Event term in this story">${esc(t)}</span>`).join("")}
+          <b>${esc(sourceLabel(m.source))}</b>
+          ${m.source_name && m.source_name !== sourceLabel(m.source) ? `<span>${esc(m.source_name)}</span>` : ""}
+          ${m.author ? `<span>${esc(m.author)}</span>` : ""}
+          <span title="${esc(m.ts)}">${timeAgo(m.ts)}</span>
+        </div>
+        ${m.snippet && m.snippet !== m.title ? `<p class="m-snippet">${esc(m.snippet)}</p>` : ""}
+      </div>
+      <div class="m-actions">
+        <button class="icon-btn star ${m.starred ? "on" : ""}" title="Star">${m.starred ? "★ Starred" : "☆ Star"}</button>
+      </div>
+    </li>`;
+  }).join("");
+  const list = $("#ev-list");
+  list.innerHTML = append ? list.innerHTML + html
+    : html || `<li class="empty">No event stories match these filters.</li>`;
+  ev.offset += items.length;
+  $("#ev-count").textContent = `(${fmt.format(count ?? 0)})`;
+  $("#ev-more").hidden = ev.offset >= (count ?? 0);
+}
+
+async function renderEventTerms() {
+  const counts = await Promise.all(ev.terms.map((t) =>
+    sb.from("mentions").select("id", { count: "exact", head: true }).contains("matched", [pgItem(t.term)])
+      .then(({ count, error }) => (error ? null : count))));
+  $("#ev-terms").innerHTML = ev.terms.map((t, i) => `
+    <tr data-id="${t.id}">
+      <td><b>${esc(t.term)}</b></td>
+      <td><input class="ev-ex" value="${esc(t.exclude)}" placeholder="none" maxlength="1000" style="width:100%"></td>
+      <td class="num">${counts[i] == null ? "–" : fmt.format(counts[i])}</td>
+      <td><label class="switch"><input type="checkbox" class="ev-on" ${t.enabled ? "checked" : ""}><span></span></label></td>
+      <td><button class="btn danger ev-del">Delete</button></td>
+    </tr>`).join("") || `<tr><td colspan="5" class="empty">No event terms yet. Add one above, e.g. conference or summit.</td></tr>`;
+}
+
+$("#ev-days").addEventListener("click", guard(async (e) => {
+  const b = e.target.closest("button[data-days]");
+  if (!b) return;
+  ev.days = Number(b.dataset.days);
+  $$("#ev-days button").forEach((x) => x.classList.toggle("on", x === b));
+  await refreshEvents();
+}, "filter the event stories"));
+$("#ev-watchlist").addEventListener("change", guard(async () => {
+  fillEventFilters();
+  await refreshEvents();
+}, "filter the event stories"));
+for (const id of ["#ev-company", "#ev-term"]) $(id).addEventListener("change", guard(refreshEvents, "filter the event stories"));
+$("#ev-more").addEventListener("click", guard(() => loadEventList(true), "load more event stories"));
+
+$("#ev-companies").addEventListener("click", guard(async (e) => {
+  if (!e.target.closest(".ev-pick")) return;
+  const id = e.target.closest("tr").dataset.id;
+  if (![...$("#ev-company").options].some((o) => o.value === id)) { // not on the chosen watchlist
+    $("#ev-watchlist").value = "all";
+    fillEventFilters();
+  }
+  $("#ev-company").value = id;
+  await refreshEvents();
+  $("#ev-list").scrollIntoView({ behavior: "smooth", block: "start" });
+}, "show the company's event stories"));
+
+$("#ev-list").addEventListener("click", guard(async (e) => {
+  const btn = e.target.closest(".star");
+  if (!btn) return;
+  const on = !btn.classList.contains("on");
+  must(await sb.from("mentions").update({ starred: on }).eq("id", Number(btn.closest("li").dataset.id)));
+  btn.classList.toggle("on", on);
+  btn.textContent = on ? "★ Starred" : "☆ Star";
+}, "star the story"));
+
+$("#ev-export").addEventListener("click", guard(async () => {
+  const rows = await fetchAllEvents("ts, title, url, snippet, source, source_name, matched, keywords(term)", 5000);
+  if (!rows.length) { toast("No event stories to export for these filters"); return; }
+  const eventTerms = new Set(ev.terms.map((t) => t.term.toLowerCase()));
+  downloadCsv("forecaster-events", ["Date", "Company", "Event terms", "Headline", "Channel", "Outlet", "Link", "Snippet"],
+    rows.map((m) => [m.ts, m.keywords?.term, (m.matched ?? []).filter((t) => eventTerms.has(t.toLowerCase())).join("; "),
+      m.title, sourceLabel(m.source), m.source_name, m.url, m.snippet]));
+}, "export the event stories"));
+
+$("#ev-form").addEventListener("submit", guard(async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const term = f.get("term").trim();
+  if (term.length < 2) throw new Error("The event term must be at least 2 characters");
+  const res = await sb.from("keywords").insert({ term, exclude: f.get("exclude").trim(), kind: "topic", topic_group: "event" });
+  if (res.error?.code === "23505") throw new Error(`"${term}" is already a keyword or company. Delete it on the Keywords or Watchlist tab first, or pick a different term.`);
+  must(res);
+  e.target.reset();
+  await reloadKeywordList();
+  await loadEvents();
+  toast("Event term added. It's collected from the next run.");
+}, "add the event term"));
+
+$("#ev-terms").addEventListener("change", guard(async (e) => {
+  const id = e.target.closest("tr")?.dataset.id;
+  if (!id) return;
+  if (e.target.classList.contains("ev-on")) {
+    must(await sb.from("keywords").update({ enabled: e.target.checked }).eq("id", id));
+    ev.terms = (await fetchEventTerms()) ?? [];
+    fillEventFilters();
+  }
+  if (e.target.classList.contains("ev-ex")) {
+    must(await sb.from("keywords").update({ exclude: e.target.value.trim() }).eq("id", id));
+    toast("Exclusions saved. They apply to stories collected from the next run.");
+  }
+}, "update the event term"));
+
+$("#ev-terms").addEventListener("click", guard(async (e) => {
+  const tr = e.target.closest("tr");
+  if (!tr?.dataset.id || !e.target.classList.contains("ev-del")) return;
+  if (!confirm(`Delete the event term "${$("b", tr).textContent}"? Stories already collected stay, but no longer show here unless they contain another event term.`)) return;
+  must(await sb.from("keywords").delete().eq("id", tr.dataset.id));
+  await reloadKeywordList();
+  await loadEvents();
+}, "delete the event term"));
 
 // ------------------------------------------------------------------ sources & feeds
 async function loadCatalogue() {
@@ -2472,6 +2724,7 @@ function refreshActiveView() {
   if (v === "dashboard") guard(refreshDashboard, "refresh the dashboard")();
   else if (v === "watchlist") guard(loadWatchlist, "refresh the watchlist")();
   else if (v === "keywords") guard(loadKeywords, "refresh keywords")();
+  else if (v === "events") guard(loadEvents, "refresh events")();
   else if (v === "logs") guard(() => loadLogs(false), "refresh logs")();
 }
 

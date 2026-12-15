@@ -379,3 +379,10 @@ button.is-busy::after {
 .review-choice legend { padding: 0; margin-bottom: 4px; }
 #review-headline { margin: 0; font-weight: 600; }
 .weekdays { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
+
+/* Events tab */
+#view-events .card-head { flex-wrap: wrap; gap: 8px; }
+#view-events .actions { flex-wrap: wrap; align-items: center; }
+#view-events .tiles { grid-template-columns: repeat(4, 1fr); margin: 12px 0 0; }
+#ev-companies .pill { margin: 1px 2px; }
+@media (max-width: 900px) { #view-events .tiles { grid-template-columns: repeat(2, 1fr); } }

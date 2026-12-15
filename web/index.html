@@ -65,6 +65,7 @@
     <button class="tab active" data-view="dashboard">Dashboard</button>
     <button class="tab" data-view="watchlist">Watchlist</button>
     <button class="tab" data-view="keywords">Keywords</button>
+    <button class="tab" data-view="events">Events</button>
     <button class="tab" data-view="sources">Sources</button>
     <button class="tab" data-view="logs">Logs</button>
     <button class="tab" data-view="settings">Settings</button>
@@ -357,9 +358,55 @@
     </div>
     <div class="card">
       <h3>Keywords</h3>
-      <p class="muted small">Companies are managed on the Watchlist tab. <i>Stories</i> counts company stories containing the keyword.</p>
+      <p class="muted small">Companies are managed on the Watchlist tab; conference and event terms on the Events tab. <i>Stories</i> counts company stories containing the keyword.</p>
       <table class="tbl"><thead><tr><th>Keyword</th><th>Excludes</th><th class="num">Stories</th><th>Active</th><th></th></tr></thead>
         <tbody id="kw-list"></tbody></table>
+    </div>
+  </section>
+
+  <!-- ======================== EVENTS ======================== -->
+  <section id="view-events" class="view">
+    <div id="ev-setup" class="run-alert" hidden>Event tracking isn't set up in the database yet. An admin needs to run <code>npm run db:push</code>, then reload this page.</div>
+    <div class="card">
+      <div class="card-head">
+        <h3>Events &amp; conferences</h3>
+        <div class="actions">
+          <select id="ev-watchlist" title="Only companies on this watchlist"><option value="all">All watchlists</option></select>
+          <select id="ev-company"><option value="">All companies</option></select>
+          <select id="ev-term"><option value="">Any event term</option></select>
+          <div class="seg" id="ev-days"><button data-days="30">30d</button><button data-days="90" class="on">90d</button><button data-days="365">1 year</button></div>
+          <button class="btn" id="ev-export">Export CSV</button>
+        </div>
+      </div>
+      <p class="muted">Stories that name a watchlist company together with an event term below: conferences they attend, talks they give, awards they win. Use it to plan sponsorships, meetings and outreach. New terms are collected from the next run.</p>
+      <div class="tiles">
+        <div class="tile"><div class="tile-label">Event mentions</div><div class="tile-value" id="ev-t-total">–</div></div>
+        <div class="tile"><div class="tile-label">Companies</div><div class="tile-value" id="ev-t-companies">–</div></div>
+        <div class="tile"><div class="tile-label">Top event term</div><div class="tile-value small" id="ev-t-term">–</div></div>
+        <div class="tile"><div class="tile-label">Last 7 days</div><div class="tile-value" id="ev-t-week">–</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Companies at events</h3>
+      <p class="muted small">Most event mentions first. Click a company to see only its stories.</p>
+      <div class="tbl-scroll"><table class="tbl"><thead><tr><th>Company</th><th class="num">Mentions</th><th>Event terms</th><th>Latest</th></tr></thead>
+        <tbody id="ev-companies"></tbody></table></div>
+    </div>
+    <div class="card">
+      <div class="card-head"><h3>Event stories <span class="muted" id="ev-count"></span></h3></div>
+      <ul id="ev-list" class="mentions"></ul>
+      <div class="pager"><button class="btn" id="ev-more">Load more</button></div>
+    </div>
+    <div class="card">
+      <h3>Event terms</h3>
+      <p class="muted">A story counts as an event story when it names a company <b>and</b> contains one of these terms (plurals count too). Exclusions are comma-separated; a term doesn't count in stories containing any of them.</p>
+      <form id="ev-form" class="row-form">
+        <input name="term" placeholder="Event term, e.g. NAREIT, CREtech, roundtable" required minlength="2" maxlength="200">
+        <input name="exclude" placeholder="Exclude terms (optional, comma-separated)" maxlength="1000">
+        <button class="btn primary">Add</button>
+      </form>
+      <table class="tbl"><thead><tr><th>Term</th><th>Excludes</th><th class="num">Mentions</th><th>Active</th><th></th></tr></thead>
+        <tbody id="ev-terms"></tbody></table>
     </div>
   </section>
 
