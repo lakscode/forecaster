@@ -61,15 +61,6 @@
 <div id="screen-app" hidden>
 <header class="topbar">
   <div class="brand"><img class="brand-logo" src="images/restack-logo.png" alt="REstack" width="139" height="24"><span class="product">Forecaster</span></div>
-  <nav class="tabs" role="tablist">
-    <button class="tab active" data-view="dashboard">Dashboard</button>
-    <button class="tab" data-view="watchlist">Watchlist</button>
-    <button class="tab" data-view="keywords">Keywords</button>
-    <button class="tab" data-view="events">Events</button>
-    <button class="tab" data-view="sources">Sources</button>
-    <button class="tab" data-view="logs">Logs</button>
-    <button class="tab" data-view="settings">Settings</button>
-  </nav>
   <div class="run-box">
     <span id="run-status" class="muted"></span>
     <button id="run-now" class="btn primary">Run now</button>
@@ -77,20 +68,38 @@
   </div>
 </header>
 
+<div class="app-shell" id="app-shell">
+  <aside class="sidenav" id="sidenav">
+    <nav class="tabs" aria-label="Main menu">
+      <button class="tab active" data-view="dashboard" title="Dashboard" aria-current="page"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z"/></svg><span class="tab-label">Dashboard</span></button>
+      <button class="tab" data-view="watchlist" title="Watchlist"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg><span class="tab-label">Watchlist</span></button>
+      <button class="tab" data-view="keywords" title="Keywords"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12V4h8l10 10-8 8L3 12zM7.5 7.5h.01"/></svg><span class="tab-label">Keywords</span></button>
+      <button class="tab" data-view="events" title="Events"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16v14H4zM4 10h16M8 3v5M16 3v5"/></svg><span class="tab-label">Events</span></button>
+      <button class="tab" data-view="sources" title="Sources"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19h.01M4 11a9 9 0 0 1 9 9M4 4a16 16 0 0 1 16 16"/></svg><span class="tab-label">Sources</span></button>
+      <button class="tab" data-view="logs" title="Logs"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h9l4 4v14H6zM9 11h7M9 15h7M9 7h3"/></svg><span class="tab-label">Logs</span></button>
+      <button class="tab" data-view="settings" title="Settings"><svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6zM19 12l2-1-1-3-2 .3-1.4-1.4L17 5l-3-1-1 2h-2L10 4 7 5l.4 2.3L6 8.6 4 8.3 3 11l2 1-2 1 1 3 2-.3 1.4 1.4L7 19l3 1 1-2h2l1 2 3-1-.4-2.3 1.4-1.4 2 .3 1-3z"/></svg><span class="tab-label">Settings</span></button>
+    </nav>
+    <button type="button" class="nav-toggle" id="nav-toggle" aria-expanded="true" aria-controls="sidenav" title="Collapse the menu">
+      <svg class="tab-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg><span class="tab-label">Collapse</span>
+    </button>
+  </aside>
+
 <main>
   <!-- ======================== DASHBOARD ======================== -->
   <section id="view-dashboard" class="view active">
     <div id="run-alert" class="run-alert" hidden></div>
     <div class="dash-layout" id="dash-layout">
-    <aside class="filter-side" id="filter-side" aria-label="Filters">
-      <div class="fs-head">
-        <h3>Filters <span class="fs-count" id="fs-count" hidden></span></h3>
-        <button type="button" class="link" id="fs-reset" hidden>Reset</button>
-        <button type="button" class="icon-btn fs-toggle" id="fs-toggle" aria-expanded="true" aria-controls="fs-body" title="Hide filters">»</button>
+      <div class="dash-watchlist">
+        <label for="f-watchlist">Watchlist</label>
+        <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
+        <button type="button" class="btn wl-default" id="f-default" aria-pressed="false">☆ Make default</button>
       </div>
-      <button type="button" class="fs-rail" id="fs-rail" title="Show filters" aria-controls="fs-body">
-        <span class="fs-rail-icon">«</span><span class="fs-rail-text">Filters</span><span class="fs-count" id="fs-rail-count" hidden></span>
-      </button>
+    <div class="filter-side" id="filter-side" role="region" aria-label="Filters">
+      <div class="fs-head">
+        <h3><button type="button" class="fs-toggle" id="fs-toggle" aria-expanded="true" aria-controls="fs-body" title="Hide filters"><span class="fs-caret" aria-hidden="true">▾</span> Filters <span class="fs-count" id="fs-count" hidden></span></button></h3>
+        <button type="button" class="link" id="fs-reset" hidden>Reset filters</button>
+        <button type="button" class="btn fs-collapse" id="fs-collapse" aria-expanded="true" aria-controls="fs-body">Hide filters ▴</button>
+      </div>
       <div class="fs-body" id="fs-body">
         <div class="fs-group">
           <label class="fs-label" for="f-q">Search</label>
@@ -148,14 +157,8 @@
           <label class="check" title="Show each story once, with the other outlets that reported it"><input id="f-grouped" type="checkbox" checked> Group same story</label>
         </div>
       </div>
-    </aside>
+    </div>
     <div class="dash-main">
-      <div class="dash-watchlist">
-        <label for="f-watchlist">Watchlist</label>
-        <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
-        <button type="button" class="btn wl-default" id="f-default" aria-pressed="false">☆ Make default</button>
-      </div>
-
     <div class="tiles">
       <div class="tile"><div class="tile-label">Stories</div><div class="tile-value" id="t-stories">–</div><div class="tile-sub" id="t-stories-sub"></div></div>
       <div class="tile"><div class="tile-label">Mentions</div><div class="tile-value" id="t-total">–</div></div>
@@ -599,6 +602,7 @@
     </div>
   </section>
 </main>
+</div>
 </div>
 
 <div id="tooltip" class="tooltip" hidden></div>

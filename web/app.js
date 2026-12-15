@@ -411,12 +411,32 @@ async function onSession(session) {
   if (!state.booted) await boot();
 }
 
+// ------------------------------------------------------------------ left menu
+// Collapsed shows icons only. The choice is kept per browser; narrow screens start collapsed.
+const NAV_KEY = "forecaster.nav";
+function setNavCollapsed(collapsed, save) {
+  $("#app-shell").classList.toggle("nav-collapsed", collapsed);
+  const t = $("#nav-toggle");
+  t.setAttribute("aria-expanded", String(!collapsed));
+  t.title = collapsed ? "Expand the menu" : "Collapse the menu";
+  $(".tab-label", t).textContent = collapsed ? "Expand" : "Collapse";
+  if (save) localStorage.setItem(NAV_KEY, collapsed ? "collapsed" : "expanded");
+}
+setNavCollapsed((localStorage.getItem(NAV_KEY) ?? (matchMedia("(max-width: 900px)").matches ? "collapsed" : "expanded")) === "collapsed", false);
+$("#nav-toggle").addEventListener("click", () => setNavCollapsed(!$("#app-shell").classList.contains("nav-collapsed"), true));
+// The menu sits under the sticky top bar, whose height changes when it wraps on narrow screens.
+new ResizeObserver(([e]) => document.documentElement.style.setProperty("--topbar-h", `${Math.ceil(e.target.getBoundingClientRect().height)}px`))
+  .observe($(".topbar"));
+
 // ------------------------------------------------------------------ tabs
 $$(".tab").forEach((b) => b.addEventListener("click", () => {
-  $$(".tab").forEach((t) => t.classList.toggle("active", t === b));
+  $$(".tab").forEach((t) => {
+    t.classList.toggle("active", t === b);
+    if (t === b) t.setAttribute("aria-current", "page"); else t.removeAttribute("aria-current");
+  });
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${b.dataset.view}`));
   const loaders = { dashboard: refreshDashboard, watchlist: loadWatchlist, keywords: loadKeywords, events: loadEvents, sources: loadSources, logs: () => loadLogs(false), settings: loadSettings };
-  guard(loaders[b.dataset.view], `load the ${b.textContent} tab`)();
+  guard(loaders[b.dataset.view], `load the ${b.textContent.trim()} tab`)();
 }));
 
 // ------------------------------------------------------------------ dashboard
@@ -848,25 +868,27 @@ function setDates(from, to) {
   else setDates(from, to);
   await refreshDashboard();
 }, "filter by date")));
-// ---- filter sidebar: collapse, count of filters in use, reset
-// Collapsed unless the person opened it last time ("1").
-const FS_KEY = "forecaster.filtersOpen";
-function setFiltersCollapsed(collapsed) {
+// ---- filter panel above the cards: collapse, count of filters in use, reset
+// Open unless the person folded it last time ("0"). The count badge stays visible while folded.
+const FS_KEY = "forecaster.filtersPanel";
+function setFiltersCollapsed(collapsed, save = true) {
   $("#dash-layout").classList.toggle("fs-collapsed", collapsed);
   $("#fs-toggle").setAttribute("aria-expanded", String(!collapsed));
-  $("#fs-rail").setAttribute("aria-expanded", String(!collapsed));
-  localStorage.setItem(FS_KEY, collapsed ? "0" : "1");
-  // The daily chart sizes itself to its card; redraw it for the new width.
-  requestAnimationFrame(() => window.dispatchEvent(new Event("resize")));
+  $("#fs-toggle").title = collapsed ? "Show filters" : "Hide filters";
+  $("#fs-collapse").setAttribute("aria-expanded", String(!collapsed));
+  $("#fs-collapse").textContent = collapsed ? "Show filters ▾" : "Hide filters ▴";
+  if (save) localStorage.setItem(FS_KEY, collapsed ? "0" : "1");
 }
-$("#fs-toggle").addEventListener("click", () => setFiltersCollapsed(true));
-$("#fs-rail").addEventListener("click", () => {
-  setFiltersCollapsed(false);
-  $("#f-q").focus();
-});
-setFiltersCollapsed(localStorage.getItem(FS_KEY) !== "1");
+const toggleFilters = () => {
+  const collapsed = !$("#dash-layout").classList.contains("fs-collapsed");
+  setFiltersCollapsed(collapsed);
+  if (!collapsed) $("#f-q").focus();
+};
+$("#fs-toggle").addEventListener("click", toggleFilters);
+$("#fs-collapse").addEventListener("click", toggleFilters);
+setFiltersCollapsed(localStorage.getItem(FS_KEY) === "0", false);
 
-/** Filters in the sidebar set away from their defaults (the watchlist is above the page, not a sidebar filter). */
+/** Filters in the panel set away from their defaults (the watchlist picker sits above the panel and isn't counted). */
 function activeFilterCount() {
   const changed = [
     $("#f-q").value.trim(), $("#f-keyword").value, $("#f-topic").value, $("#f-source").value, $("#f-sentiment").value, $("#f-deal").value,
@@ -877,11 +899,10 @@ function activeFilterCount() {
 }
 function updateFilterCount() {
   const n = activeFilterCount();
-  for (const id of ["#fs-count", "#fs-rail-count"]) {
-    $(id).hidden = !n;
-    $(id).textContent = String(n);
-    $(id).title = `${n} filter${n === 1 ? "" : "s"} in use`;
-  }
+  const badge = $("#fs-count");
+  badge.hidden = !n;
+  badge.textContent = String(n);
+  badge.title = `${n} filter${n === 1 ? "" : "s"} in use`;
   $("#fs-reset").hidden = !n;
 }
 $("#fs-reset").addEventListener("click", guard(async () => {
