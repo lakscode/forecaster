@@ -88,7 +88,7 @@
   <!-- ======================== DASHBOARD ======================== -->
   <section id="view-dashboard" class="view active">
     <div id="run-alert" class="run-alert" hidden></div>
-    <div class="dash-layout" id="dash-layout">
+    <div class="dash-layout fs-collapsed" id="dash-layout">
       <div class="dash-watchlist">
         <label for="f-watchlist">Watchlist</label>
         <select id="f-watchlist" class="wl-filter" title="Show mentions for one watchlist; Run now then collects only that list"><option value="all">All watchlists</option></select>
@@ -96,9 +96,9 @@
       </div>
     <div class="filter-side" id="filter-side" role="region" aria-label="Filters">
       <div class="fs-head">
-        <h3><button type="button" class="fs-toggle" id="fs-toggle" aria-expanded="true" aria-controls="fs-body" title="Hide filters"><span class="fs-caret" aria-hidden="true">▾</span> Filters <span class="fs-count" id="fs-count" hidden></span></button></h3>
+        <h3><button type="button" class="fs-toggle" id="fs-toggle" aria-expanded="false" aria-controls="fs-body" title="Show filters"><span class="fs-caret" aria-hidden="true">▾</span> Filters <span class="fs-count" id="fs-count" hidden></span></button></h3>
         <button type="button" class="link" id="fs-reset" hidden>Reset filters</button>
-        <button type="button" class="btn fs-collapse" id="fs-collapse" aria-expanded="true" aria-controls="fs-body">Hide filters ▴</button>
+        <button type="button" class="btn fs-collapse" id="fs-collapse" aria-expanded="false" aria-controls="fs-body">Show filters ▾</button>
       </div>
       <div class="fs-body" id="fs-body">
         <div class="fs-group">
@@ -217,8 +217,8 @@
       </div>
     </div>
 
-    <div class="card" id="wl-auto" hidden>
-      <div class="card-head"><h3>Schedule &amp; email for <span id="wl-auto-name"></span></h3><span id="wl-email-status" class="small"></span></div>
+    <div class="card collapsible collapsed" id="wl-auto" hidden>
+      <div class="card-head"><h3><button type="button" class="card-toggle" aria-expanded="false" aria-controls="wl-auto-form"><span class="fs-caret" aria-hidden="true">▾</span> Schedule &amp; email for <span id="wl-auto-name"></span></button></h3><span id="wl-email-status" class="small"></span></div>
       <form id="wl-auto-form" class="stack-form">
         <div class="seg" id="wl-sched-mode" role="radiogroup" aria-label="Schedule for this list">
           <button type="button" data-mode="off">Off</button>
@@ -262,29 +262,35 @@
       </form>
     </div>
 
-    <div class="card" id="wl-brief" hidden>
-      <div class="card-head"><h3>Brief for <span id="wl-brief-name"></span></h3><span id="wl-brief-ai" class="small"></span></div>
+    <div class="card collapsible collapsed" id="wl-brief" hidden>
+      <div class="card-head"><h3><button type="button" class="card-toggle" aria-expanded="false" aria-controls="wl-brief-form"><span class="fs-caret" aria-hidden="true">▾</span> Brief for <span id="wl-brief-name"></span></button></h3><span id="wl-brief-ai" class="small"></span></div>
       <form id="wl-brief-form" class="stack-form">
-        <label class="check"><input type="checkbox" name="brief_enabled"> Email a brief written by Claude on a schedule</label>
-        <p class="muted small">Claude reads the list's stories since the last brief (the last 7 days for the first one) and writes a short report: the main development, key deals with links, themes and what to watch. Stories set aside as not deals are left out. If Claude isn't available, the brief still goes out with the figures and the deal list.</p>
-        <fieldset class="weekdays" aria-label="Days to send the brief">
-          <span class="fs-label">Send on</span>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="1"> Mon</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="2"> Tue</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="3"> Wed</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="4"> Thu</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="5"> Fri</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="6"> Sat</label>
-          <label class="check"><input type="checkbox" name="brief_weekdays" value="7"> Sun</label>
+        <label class="check check-strong"><input type="checkbox" name="brief_enabled"> Email a brief written by Claude on a schedule</label>
+        <p class="muted small form-note">Claude reads the list's stories since the last brief (the last 7 days for the first one) and writes a short report: the main development, key deals with links, themes and what to watch. Stories set aside as not deals are left out. If Claude isn't available, the brief still goes out with the figures and the deal list.</p>
+        <fieldset class="weekdays form-row" aria-label="Days to send the brief">
+          <span class="row-label">Send on</span>
+          <span class="day-chips">
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="1"><span>Mon</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="2"><span>Tue</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="3"><span>Wed</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="4"><span>Thu</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="5"><span>Fri</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="6"><span>Sat</span></label>
+            <label class="day-chip"><input type="checkbox" name="brief_weekdays" value="7"><span>Sun</span></label>
+          </span>
         </fieldset>
-        <div class="daily-box">
-          <label>At <input type="time" name="brief_time" value="08:00" required></label>
-          <label>Time zone <select name="brief_timezone" id="wl-brief-tz"></select></label>
+        <div class="form-row">
+          <span class="row-label">At</span>
+          <input type="time" name="brief_time" value="08:00" required aria-label="Time to send the brief">
+          <label class="inline-label">Time zone <select name="brief_timezone" id="wl-brief-tz"></select></label>
         </div>
-        <label>Send the brief to
-          <input name="brief_to" type="text" placeholder="partner@restack.com, analyst@restack.com" maxlength="2000" autocomplete="off">
-        </label>
-        <div><button type="button" class="link" id="wl-brief-copy">Use the same recipients as the email above</button></div>
+        <div class="form-row form-row-top">
+          <label class="row-label" for="wl-brief-to">Send to</label>
+          <div class="row-field">
+            <input id="wl-brief-to" name="brief_to" type="text" placeholder="partner@restack.com, analyst@restack.com" maxlength="2000" autocomplete="off">
+            <button type="button" class="link" id="wl-brief-copy">Use the same recipients as the email above</button>
+          </div>
+        </div>
         <p class="muted" id="wl-brief-next"></p>
         <div class="actions">
           <button class="btn primary">Save brief</button>
@@ -369,7 +375,14 @@
 
   <!-- ======================== EVENTS ======================== -->
   <section id="view-events" class="view">
-    <div id="ev-setup" class="run-alert" hidden>Event tracking isn't set up in the database yet. An admin needs to run <code>npm run db:push</code>, then reload this page.</div>
+    <div id="ev-setup" class="run-alert ev-setup" hidden>
+      <b>Event tracking isn't set up in the database yet.</b> Someone with admin access to the Supabase project needs to apply the Events update once, in either of these ways:
+      <ol>
+        <li>In the Supabase Dashboard, open <b>SQL Editor</b>, paste the contents of <code>supabase/migrations/20261215000000_event_tracking.sql</code> and then <code>20261215000001_canadian_cre_events.sql</code>, and click <b>Run</b>.</li>
+        <li>Or, from the project folder: <code>npm run db:push</code>.</li>
+      </ol>
+      <button type="button" class="btn" id="ev-recheck">Check again</button>
+    </div>
     <div class="card">
       <div class="card-head">
         <h3>Events &amp; conferences</h3>

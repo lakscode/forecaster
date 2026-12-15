@@ -105,6 +105,13 @@ input[type=checkbox] { padding: 0; }
 .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
 .card-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }
 .card-head h3 { margin: 0; }
+/* Cards that fold to their header (.collapsible; .collapsed hides everything below the header). */
+.card-toggle { all: unset; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; border-radius: 6px; padding: 2px 4px; }
+.card-toggle:hover { color: var(--brand); }
+.card-toggle:focus-visible { outline: 2px solid var(--brand); }
+.card.collapsed > .card-head { margin-bottom: 0; }
+.card.collapsed > :not(.card-head) { display: none; }
+.card.collapsed .fs-caret { transform: rotate(-90deg); }
 .actions { display: flex; gap: 8px; }
 .tiles { display: grid; grid-template-columns: repeat(5, 1fr); gap: 16px; margin-bottom: 16px; }
 .tile { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; }
@@ -386,7 +393,33 @@ button.is-busy::after {
 #review-headline { margin: 0; font-weight: 600; }
 .weekdays { border: 0; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; }
 
+/* ---------- compact form rows (label on the left, fields on one line) ---------- */
+/* Checkbox labels sit on one line even inside .stack-form, whose plain labels stack. */
+.stack-form label.check { flex-direction: row; align-items: center; gap: 8px; }
+.check-strong { font-weight: 600; }
+.form-note { margin: -6px 0 0; line-height: 1.5; }
+.form-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.form-row-top { align-items: flex-start; }
+.form-row-top .row-label { padding-top: 8px; }
+.row-label { flex: none; width: 72px; font-weight: 500; color: var(--text-secondary); }
+.row-field { flex: 1; min-width: 220px; display: flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.row-field input { width: 100%; }
+.stack-form label.inline-label { flex-direction: row; align-items: center; gap: 8px; }
+.inline-label select { max-width: 260px; }
+.day-chips { display: inline-flex; flex-wrap: wrap; gap: 6px; }
+.stack-form label.day-chip { display: inline-block; position: relative; }
+.day-chip input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.day-chip span { display: inline-block; min-width: 44px; padding: 5px 10px; text-align: center; border: 1px solid var(--border);
+  border-radius: 999px; background: var(--surface-1); color: var(--text-secondary); cursor: pointer; font-size: 13px; }
+.day-chip span:hover { border-color: var(--text-secondary); }
+.day-chip input:checked + span { background: var(--brand); border-color: var(--brand); color: var(--brand-ink); font-weight: 600; }
+.day-chip input:focus-visible + span { outline: 2px solid var(--brand); outline-offset: 2px; }
+/* Schedule rows: time and time zone side by side. */
+.stack-form .daily-box { flex-direction: row; flex-wrap: wrap; align-items: center; gap: 10px 20px; }
+.stack-form .daily-box label { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+
 /* Events tab */
+.ev-setup ol { margin: 8px 0 10px; padding-left: 20px; line-height: 1.6; }
 #view-events .card-head { flex-wrap: wrap; gap: 8px; }
 #view-events .actions { flex-wrap: wrap; align-items: center; }
 #view-events .tiles { grid-template-columns: repeat(4, 1fr); margin: 12px 0 0; }

@@ -3,8 +3,9 @@
 -- both alike (a story is kept when it names a company and contains any active keyword), so event terms
 -- need no collector changes; the Events tab lists the mentions whose matched keywords include one.
 
+-- "if not exists" so this can also be pasted into the Supabase SQL Editor and still apply cleanly afterwards.
 alter table public.keywords
-  add column topic_group text not null default 'deal' check (topic_group in ('deal', 'event'));
+  add column if not exists topic_group text not null default 'deal' check (topic_group in ('deal', 'event'));
 
 -- The Events tab filters mentions by matched keyword.
 create index if not exists mentions_matched_idx on public.mentions using gin (matched);

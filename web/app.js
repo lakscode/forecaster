@@ -428,6 +428,19 @@ $("#nav-toggle").addEventListener("click", () => setNavCollapsed(!$("#app-shell"
 new ResizeObserver(([e]) => document.documentElement.style.setProperty("--topbar-h", `${Math.ceil(e.target.getBoundingClientRect().height)}px`))
   .observe($(".topbar"));
 
+// ------------------------------------------------------------------ collapsible cards
+// A .card.collapsible folds to its header; its title button (.card-toggle) opens and closes it.
+// Cards marked .collapsed in the page start closed on every load.
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest(".card-toggle");
+  if (!btn) return;
+  const card = btn.closest(".card.collapsible");
+  const collapsed = card.classList.toggle("collapsed");
+  btn.setAttribute("aria-expanded", String(!collapsed));
+  btn.title = collapsed ? "Show" : "Hide";
+});
+$$(".card-toggle").forEach((b) => { b.title = b.closest(".collapsed") ? "Show" : "Hide"; });
+
 // ------------------------------------------------------------------ tabs
 $$(".tab").forEach((b) => b.addEventListener("click", () => {
   $$(".tab").forEach((t) => {
@@ -869,7 +882,7 @@ function setDates(from, to) {
   await refreshDashboard();
 }, "filter by date")));
 // ---- filter panel above the cards: collapse, count of filters in use, reset
-// Open unless the person folded it last time ("0"). The count badge stays visible while folded.
+// Hidden unless the person left it open last time ("1"). The count badge stays visible while hidden.
 const FS_KEY = "forecaster.filtersPanel";
 function setFiltersCollapsed(collapsed, save = true) {
   $("#dash-layout").classList.toggle("fs-collapsed", collapsed);
@@ -886,7 +899,7 @@ const toggleFilters = () => {
 };
 $("#fs-toggle").addEventListener("click", toggleFilters);
 $("#fs-collapse").addEventListener("click", toggleFilters);
-setFiltersCollapsed(localStorage.getItem(FS_KEY) === "0", false);
+setFiltersCollapsed(localStorage.getItem(FS_KEY) !== "1", false);
 
 /** Filters in the panel set away from their defaults (the watchlist picker sits above the panel and isn't counted). */
 function activeFilterCount() {
@@ -1811,6 +1824,7 @@ function fillEventFilters() {
 async function loadEvents() {
   const terms = await fetchEventTerms();
   $("#ev-setup").hidden = eventsReady;
+  $("#ev-recheck").disabled = false;
   for (const id of ["#ev-form button", "#ev-export"]) $(id).disabled = !eventsReady;
   if (!terms) {
     $("#ev-list").innerHTML = `<li class="empty">Event tracking isn't set up yet.</li>`;
@@ -1909,6 +1923,15 @@ async function renderEventTerms() {
       <td><button class="btn danger ev-del">Delete</button></td>
     </tr>`).join("") || `<tr><td colspan="5" class="empty">No event terms yet. Add one above, e.g. conference or summit.</td></tr>`;
 }
+
+$("#ev-recheck").addEventListener("click", guard(async () => {
+  eventsReady = true; // try the database again
+  await loadEvents();
+  if (eventsReady) {
+    await reloadKeywordList();
+    toast("Event tracking is set up. Event terms are collected from the next run.");
+  } else toast("Still not set up: the Events update hasn't been applied to the database yet.");
+}, "check the event tracking setup"));
 
 $("#ev-days").addEventListener("click", guard(async (e) => {
   const b = e.target.closest("button[data-days]");
