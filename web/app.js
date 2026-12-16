@@ -652,6 +652,10 @@ function mentionHtml(m) {
     : `<button class="icon-btn review${st.relevant === false ? " yes" : ""}" title="Tell Claude it got this story wrong">${st.relevant === false ? "✓ It's a deal" : "✕ Not a deal"}</button>` +
       (st.relevant ? `<button class="icon-btn review-type" title="Change the kind of deal">Change deal type</button>` : "") +
       (st.reviewed_at ? `<button class="icon-btn unreview" title="Go back to Claude's verdict">Undo correction</button>` : "");
+  // Thumbs need migration 20261216000000 (the mention then has a rating field, even when null).
+  const rating = !("rating" in m) ? "" : `<span class="m-rate" role="group" aria-label="Rate this item">` +
+    `<button class="icon-btn thumb up ${m.rating === 1 ? "on" : ""}" title="Useful" aria-pressed="${m.rating === 1}">👍</button>` +
+    `<button class="icon-btn thumb down ${m.rating === -1 ? "on" : ""}" title="Not useful" aria-pressed="${m.rating === -1}">👎</button></span>`;
   const others = grouped() && st ? st.mention_count - 1 : 0;
   return `<li class="mention ${m.is_read ? "" : "unread"} ${st?.relevant === false ? "not-deal" : ""}" data-id="${m.id}" data-story="${st?.id ?? ""}">
     <div>
@@ -672,6 +676,7 @@ function mentionHtml(m) {
     <div class="m-actions">
       <button class="icon-btn star ${m.starred ? "on" : ""}" title="Star">${m.starred ? "★ Starred" : "☆ Star"}</button>
       <button class="icon-btn read">${m.is_read ? "Mark unread" : "Mark read"}</button>
+      ${rating}
       ${review}
     </div>
   </li>`;
@@ -759,6 +764,16 @@ $("#mentions").addEventListener("click", guard(async (e) => {
     await setMention(id, { starred: on });
     btn.classList.toggle("on", on);
     btn.textContent = on ? "★ Starred" : "☆ Star";
+  } else if (e.target.closest(".thumb")) {
+    const btn = e.target.closest(".thumb");
+    // Clicking the thumb that is already on clears the rating.
+    const value = btn.classList.contains("on") ? null : btn.classList.contains("up") ? 1 : -1;
+    await setMention(id, { rating: value });
+    for (const b of li.querySelectorAll(".thumb")) {
+      const on = value !== null && b.classList.contains(value === 1 ? "up" : "down");
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
   } else if (e.target.closest(".review, .review-type")) {
     const st = state.storyById.get(Number(li.dataset.story));
     const typeOnly = Boolean(e.target.closest(".review-type"));

@@ -181,6 +181,11 @@ input[type=checkbox] { padding: 0; }
 .m-actions .icon-btn.review.yes { background: var(--ok-bg); color: var(--ok-ink); }
 .m-actions .icon-btn.review-type { background: var(--violet-bg); color: var(--violet-ink); }
 .m-actions .icon-btn.unreview { background: var(--grid); color: var(--text-secondary); }
+.m-rate { display: flex; gap: 6px; }
+.m-actions .icon-btn.thumb { background: var(--grid); padding: 3px 10px; filter: grayscale(1); opacity: 0.75; }
+.m-actions .icon-btn.thumb:hover { opacity: 1; filter: none; }
+.m-actions .icon-btn.thumb.up.on { background: var(--ok-bg); color: var(--ok-ink); border-color: currentColor; filter: none; opacity: 1; }
+.m-actions .icon-btn.thumb.down.on { background: var(--err-bg); color: var(--err-ink); border-color: currentColor; filter: none; opacity: 1; }
 @media (prefers-color-scheme: dark) {
   .m-actions .icon-btn:hover { filter: brightness(1.2); }
   .m-actions .icon-btn.star.on { background: #5a440c; color: #ffd76a; }
