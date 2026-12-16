@@ -649,7 +649,7 @@ function mentionHtml(m) {
   // Corrections need migration 20261214000000 (the story then has a reviewed_at field, even when null).
   const canReview = st && "reviewed_at" in st;
   const review = !canReview ? ""
-    : `<button class="icon-btn review" title="Tell Claude it got this story wrong">${st.relevant === false ? "✓ It's a deal" : "✕ Not a deal"}</button>` +
+    : `<button class="icon-btn review${st.relevant === false ? " yes" : ""}" title="Tell Claude it got this story wrong">${st.relevant === false ? "✓ It's a deal" : "✕ Not a deal"}</button>` +
       (st.relevant ? `<button class="icon-btn review-type" title="Change the kind of deal">Change deal type</button>` : "") +
       (st.reviewed_at ? `<button class="icon-btn unreview" title="Go back to Claude's verdict">Undo correction</button>` : "");
   const others = grouped() && st ? st.mention_count - 1 : 0;
